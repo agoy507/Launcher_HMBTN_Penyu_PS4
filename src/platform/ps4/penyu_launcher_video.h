@@ -33,6 +33,8 @@ int penyu_launcher_video_wait_prompt(PenyuLauncherVideo *video,
                                      const char *line2,
                                      const char *line3,
                                      const char *footer);
+/* Non-blocking check whether Circle (cancel/skip) is currently held on DualShock 4. */
+bool penyu_launcher_video_cancel_pressed(PenyuLauncherVideo *video);
 void penyu_launcher_video_close(PenyuLauncherVideo *video);
 
 #ifdef __cplusplus

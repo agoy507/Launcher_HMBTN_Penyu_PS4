@@ -1,3 +1,4 @@
+#include "launcher/hmbtn_ota.h"
 #include "launcher/hmbtn_patcher.h"
 #include "launcher/msabi_bridge.h"
 #include "launcher/pe64_loader.h"
@@ -135,12 +136,46 @@ static uint32_t load_preferred_variant(void)
     return variant;
 }
 
+static bool load_ota_enabled(void)
+{
+    FILE *f = fopen(SETTINGS_PATH, "r");
+    if (!f)
+        return true; /* Enabled by default; add ota=0 in settings.cfg to disable */
+    bool enabled = true;
+    char line[64];
+    while (fgets(line, sizeof line, f)) {
+        int val = 1;
+        if (sscanf(line, "ota=%d", &val) == 1)
+            enabled = (val != 0);
+    }
+    fclose(f);
+    return enabled;
+}
+
+static void on_ota_progress(void *context, const char *line1, const char *line2, int percent)
+{
+    (void)context;
+    penyu_launcher_video_show_status(
+        launcher.video,
+        "HMBTN DYNAMIC LAUNCHER v1.2",
+        line1,
+        line2,
+        "SERVER: sipenyu.attractively.site",
+        percent);
+}
+
+static bool on_ota_cancel_check(void *context)
+{
+    (void)context;
+    return penyu_launcher_video_cancel_pressed(launcher.video);
+}
+
 static void on_patch_progress(void *context, const char *status_line, unsigned percent)
 {
     const char *patch_label = context ? (const char *)context : DATA_ROOT;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.1",
+        "HMBTN DYNAMIC LAUNCHER v1.2",
         status_line,
         patch_label,
         "DISC: " DISC_DIRECTORY,
@@ -227,15 +262,25 @@ int main(void)
     }
 
     const uint32_t preferred_variant = load_preferred_variant();
+    const bool ota_enabled = load_ota_enabled();
     HmbtnPatchedLayout layout;
     char err[512] = {0};
 
     /* Loop allows user to FTP missing files and press X to retry without closing the app */
     for (;;) {
         err[0] = '\0';
+        if (persistent_state && ota_enabled) {
+            const HmbtnOtaResult ota_res = hmbtn_ota_sync_ps4(
+                DATA_ROOT, preferred_variant,
+                on_ota_progress, on_ota_cancel_check, NULL,
+                launcher.host.diagnostics);
+            fprintf(launcher.host.diagnostics, "HMBTN Launcher: OTA sync result=%d\n", (int)ota_res);
+            fflush(launcher.host.diagnostics);
+        }
+
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.1",
+            "HMBTN DYNAMIC LAUNCHER v1.2",
             "CHECKING GAME FILES...",
             "V2.0: hmgame.dll + patch_id.hmp",
             "V1.X: HarvestMoonBTN.exe",
@@ -300,7 +345,7 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.1",
+            "HMBTN DYNAMIC LAUNCHER v1.2",
             "LOADING PE64 MODULE...",
             mode_label,
             layout.from_cache ? "ASSETS: CACHED" : "ASSETS: FRESHLY PATCHED",

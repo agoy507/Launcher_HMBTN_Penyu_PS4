@@ -34,7 +34,7 @@ typedef enum {
 enum {
     MENU_PAGE_MAIN = 0,
     MENU_PAGE_CHEATS = 1,
-    MAIN_ITEM_COUNT = 7,
+    MAIN_ITEM_COUNT = 8,
     CHEAT_ITEM_COUNT = 9,
 };
 
@@ -97,6 +97,8 @@ struct PenyuLauncherVideo {
     bool show_fps;
     int volume_percent;
     bool english;
+    bool auto_ota;
+    int variant;
     int cheat_feedback_row;
     unsigned int cheat_feedback_frames;
 };
@@ -175,9 +177,13 @@ static void save_settings(const PenyuLauncherVideo *video) {
     if (!file) {
         return;
     }
-    fprintf(file, "screen=%d\nfps=%d\nvolume=%d\nlang=%d\n",
+    fprintf(file, "screen=%d\nfps=%d\nvolume=%d\nlang=%d\nota=%d\n",
             video->screen_mode, video->show_fps ? 1 : 0,
-            video->volume_percent, video->english ? 1 : 0);
+            video->volume_percent, video->english ? 1 : 0,
+            video->auto_ota ? 1 : 0);
+    if (video->variant == 0 || video->variant == 1) {
+        fprintf(file, "variant=%s\n", video->variant == 0 ? "en" : "id");
+    }
     fclose(file);
 }
 
@@ -200,6 +206,14 @@ static void load_settings(PenyuLauncherVideo *video) {
             video->volume_percent = (val / 20) * 20;
         } else if (sscanf(line, "lang=%d", &val) == 1) {
             video->english = (val != 0);
+        } else if (sscanf(line, "ota=%d", &val) == 1) {
+            video->auto_ota = (val != 0);
+        } else if (strncmp(line, "variant=en", 10) == 0 || strncmp(line, "variant=EN", 10) == 0) {
+            video->variant = 0;
+        } else if (strncmp(line, "variant=id", 10) == 0 || strncmp(line, "variant=ID", 10) == 0) {
+            video->variant = 1;
+        } else if (sscanf(line, "variant=%d", &val) == 1 && (val == 0 || val == 1)) {
+            video->variant = val;
         }
     }
     fclose(file);
@@ -395,6 +409,7 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
             "VOLUME",
             en ? "CHEATS" : "CHEAT",
             en ? "LANGUAGE" : "BAHASA MENU",
+            en ? "AUTO UPDATE" : "AUTO-CEK UPDATE",
             en ? "RESUME GAME" : "LANJUTKAN GAME",
             en ? "QUIT GAME" : "KELUAR GAME",
         };
@@ -404,6 +419,7 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
             vol_val,
             ">",
             en ? "< ENGLISH >" : "< INDONESIA >",
+            video->auto_ota ? (en ? "< ON >" : "< NYALA >") : (en ? "< OFF >" : "< MATI >"),
             "",
             "",
         };
@@ -516,12 +532,16 @@ static void menu_step_main(PenyuLauncherVideo *video, uint32_t pressed) {
         save_settings(video);
         break;
     case 5:
+        video->auto_ota = !video->auto_ota;
+        save_settings(video);
+        break;
+    case 6:
         if (ok) {
             video->menu_visible = false;
             video->swallow_until_release = true;
         }
         break;
-    case 6:
+    case 7:
         if (ok) {
             save_settings(video);
             if (video->callbacks.request_quit) {
@@ -1152,6 +1172,8 @@ PenyuLauncherVideo *penyu_launcher_video_open(PenyuHost *host) {
     video->pad_handle = -1;
     video->screen_mode = SCREEN_WIDE_16_9;
     video->volume_percent = 100;
+    video->auto_ota = true;
+    video->variant = -1;
 
     video->frame_buf = calloc((size_t)PENYU_VRAM_WIDTH * PENYU_VRAM_BANK_HEIGHT, sizeof(uint32_t));
     video->rgb555_lut = calloc(32768u, sizeof(uint32_t));
@@ -1338,6 +1360,17 @@ int penyu_launcher_video_wait_prompt(PenyuLauncherVideo *video,
         }
         sceKernelUsleep(33000u);
     }
+}
+
+bool penyu_launcher_video_cancel_pressed(PenyuLauncherVideo *video) {
+    if (!video || video->pad_handle < 0) {
+        return false;
+    }
+    OrbisPadData pad = {0};
+    if (scePadReadState(video->pad_handle, &pad) >= 0 && pad.connected) {
+        return (map_pad_state(&pad) & PORT_BASE_BUTTON_CIRCLE) != 0u;
+    }
+    return false;
 }
 
 void penyu_launcher_video_close(PenyuLauncherVideo *video) {

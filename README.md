@@ -1,6 +1,11 @@
-# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.01)
+# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.02)
 
-Launcher PS4 standalone yang memuat biner Windows x86-64 Penyu (baik **v2.0+ `hmgame.dll` + `patch_id.hmp`/`patch_en.hmp`** maupun **v1.x `HarvestMoonBTN.exe`**) dan disc PS1 USA original langsung dari `/data/HMBTN_Launcher/` secara dinamis saat runtime, sehingga update game di masa depan tidak perlu rebuild PKG.
+Launcher PS4 standalone yang memiliki **Auto-OTA Downloader bawaan di dalam PKG** (memakai `libSceHttp`/`libSceSsl`/`libSceNet`) untuk mengecek & mengunduh pembaruan `hmgame.dll`, `patch_id.hmp`, dan `patch_en.hmp` langsung ke `/data/HMBTN_Launcher/` tiap kali dibuka (otomatis melewati jika PS4 offline atau tekan **O** untuk skip), lalu memuat biner Windows x86-64 Penyu (v2.0+ maupun v1.x) bersama disc PS1 USA original secara dinamis saat runtime.
+
+## Fitur Utama (`v01.02`)
+- **Built-in Auto-OTA Downloader di PS4**: otomatis cek `hmbtn-loader.json`, unduh hanya file yang berubah ke file sementara `.part`, verifikasi SHA-256 penuh sebelum mengganti file lama, bebas kill-switch remote, aman dimainkan offline, dan dapat dinyalakan/dimatikan langsung dari menu in-game **L3 + R3** (`AUTO-CEK UPDATE: NYALA/MATI`, tersimpan sebagai `ota=1/0` di `settings.cfg`).
+- **Dynamic PE64 Loader + `ms_abi` Bridge**: mendukung `hmgame.dll` v2.0+ (resolver `.pdata`/AOB/xref otomatis) dan fallback `HarvestMoonBTN.exe` v1.x.
+- **Native `HMBTNHP1` / `HMBTNHPS` Patcher + Smart Cache**: otomatis membangun ulang `/data/HMBTN_Launcher/cache/` hanya saat `.hmp`/`.exe` berubah.
 
 ## Struktur Folder di PS4 (`/data/HMBTN_Launcher/`)
 
@@ -40,7 +45,7 @@ Alat ini otomatis membaca manifest `hmbtn-loader.json`, membandingkan SHA-256 lo
 ## Memilih Versi Bahasa Game (`ID` / `EN`) & Kontrol
 
 - Default: **Indonesia (`gameid`, `variant=1`)**. Untuk English (`gameen`), tambahkan `variant=en` di `/data/HMBTN_Launcher/settings.cfg`.
-- Menu in-game: tekan **L3 + R3** atau **L1 + R1 + Touchpad**.
+- Menu in-game: tekan **L3 + R3** atau **L1 + R1 + Touchpad** (layar, FPS, volume, cheat, bahasa menu, dan toggle **Auto-Cek Update: Nyala/Mati**).
 
 ## Build PS4 PKG
 

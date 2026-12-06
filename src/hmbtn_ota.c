@@ -1,0 +1,757 @@
+#include "launcher/hmbtn_ota.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#ifdef HMBTN_PS4
+#include <orbis/Http.h>
+#include <orbis/Net.h>
+#include <orbis/Ssl.h>
+#include <orbis/Sysmodule.h>
+#endif
+
+/* ---- Self-contained FIPS 180-4 SHA-256 ---- */
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t buf[64];
+    size_t buflen;
+} Sha256Ctx;
+
+static const uint32_t K256[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+static inline uint32_t rotr32(uint32_t x, unsigned n)
+{
+    return (x >> n) | (x << (32u - n));
+}
+
+static void sha256_transform(Sha256Ctx *ctx, const uint8_t block[64])
+{
+    uint32_t w[64];
+    for (unsigned i = 0; i < 16u; ++i) {
+        w[i] = ((uint32_t)block[i * 4u] << 24u) |
+               ((uint32_t)block[i * 4u + 1u] << 16u) |
+               ((uint32_t)block[i * 4u + 2u] << 8u) |
+               (uint32_t)block[i * 4u + 3u];
+    }
+    for (unsigned i = 16u; i < 64u; ++i) {
+        const uint32_t s0 = rotr32(w[i - 15u], 7u) ^ rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+        const uint32_t s1 = rotr32(w[i - 2u], 17u) ^ rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+
+    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
+    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
+
+    for (unsigned i = 0; i < 64u; ++i) {
+        const uint32_t S1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
+        const uint32_t ch = (e & f) ^ ((~e) & g);
+        const uint32_t t1 = h + S1 + ch + K256[i] + w[i];
+        const uint32_t S0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+}
+
+static void sha256_init(Sha256Ctx *ctx)
+{
+    ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu; ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu; ctx->state[7] = 0x5be0cd19u;
+    ctx->bitlen = 0;
+    ctx->buflen = 0;
+}
+
+static void sha256_update(Sha256Ctx *ctx, const uint8_t *data, size_t len)
+{
+    for (size_t i = 0; i < len; ++i) {
+        ctx->buf[ctx->buflen++] = data[i];
+        if (ctx->buflen == 64u) {
+            sha256_transform(ctx, ctx->buf);
+            ctx->bitlen += 512u;
+            ctx->buflen = 0;
+        }
+    }
+}
+
+static void sha256_final_hex(Sha256Ctx *ctx, char out_hex[65])
+{
+    const uint64_t total_bits = ctx->bitlen + (uint64_t)ctx->buflen * 8u;
+    ctx->buf[ctx->buflen++] = 0x80u;
+    if (ctx->buflen > 56u) {
+        while (ctx->buflen < 64u)
+            ctx->buf[ctx->buflen++] = 0;
+        sha256_transform(ctx, ctx->buf);
+        ctx->buflen = 0;
+    }
+    while (ctx->buflen < 56u)
+        ctx->buf[ctx->buflen++] = 0;
+    for (unsigned i = 0; i < 8u; ++i)
+        ctx->buf[56u + i] = (uint8_t)(total_bits >> (56u - i * 8u));
+    sha256_transform(ctx, ctx->buf);
+
+    static const char hex[] = "0123456789abcdef";
+    for (unsigned i = 0; i < 8u; ++i) {
+        const uint32_t v = ctx->state[i];
+        for (unsigned b = 0; b < 4u; ++b) {
+            const uint8_t byte = (uint8_t)(v >> (24u - b * 8u));
+            out_hex[i * 8u + b * 2u] = hex[byte >> 4u];
+            out_hex[i * 8u + b * 2u + 1u] = hex[byte & 0x0fu];
+        }
+    }
+    out_hex[64] = '\0';
+}
+
+bool hmbtn_sha256_bytes_hex(const uint8_t *data, size_t size, char out_hex[65])
+{
+    if ((!data && size > 0) || !out_hex)
+        return false;
+    Sha256Ctx ctx;
+    sha256_init(&ctx);
+    if (size > 0)
+        sha256_update(&ctx, data, size);
+    sha256_final_hex(&ctx, out_hex);
+    return true;
+}
+
+bool hmbtn_sha256_file_hex(const char *path, char out_hex[65])
+{
+    if (!path || !out_hex)
+        return false;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return false;
+    uint8_t *buf = malloc(65536u);
+    if (!buf) {
+        fclose(f);
+        return false;
+    }
+    Sha256Ctx ctx;
+    sha256_init(&ctx);
+    for (;;) {
+        const size_t n = fread(buf, 1, 65536u, f);
+        if (n > 0)
+            sha256_update(&ctx, buf, n);
+        if (n < 65536u)
+            break;
+    }
+    const bool err = ferror(f) != 0;
+    fclose(f);
+    free(buf);
+    if (err)
+        return false;
+    sha256_final_hex(&ctx, out_hex);
+    return true;
+}
+
+/* ---- Minimal safe JSON slice extractor for hmbtn-loader.json ---- */
+
+static const char *skip_ws(const char *p, const char *end)
+{
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+        ++p;
+    return p;
+}
+
+static const char *skip_json_string(const char *p, const char *end)
+{
+    if (p >= end || *p != '"')
+        return p;
+    ++p;
+    while (p < end) {
+        if (*p == '\\' && p + 1 < end) {
+            p += 2;
+            continue;
+        }
+        if (*p == '"')
+            return p + 1;
+        ++p;
+    }
+    return end;
+}
+
+/* Find a direct child key inside a JSON object span [obj_start, obj_end). */
+static bool json_find_key(const char *obj_start, const char *obj_end,
+                          const char *key, const char **val_start, const char **val_end)
+{
+    const size_t klen = strlen(key);
+    const char *p = skip_ws(obj_start, obj_end);
+    if (p >= obj_end || *p != '{')
+        return false;
+    ++p;
+    int depth = 1;
+    while (p < obj_end && depth > 0) {
+        p = skip_ws(p, obj_end);
+        if (p >= obj_end)
+            break;
+        if (*p == '"') {
+            const char *s_end = skip_json_string(p, obj_end);
+            const bool is_key_at_depth1 = (depth == 1);
+            const char *after = skip_ws(s_end, obj_end);
+            if (is_key_at_depth1 && after < obj_end && *after == ':') {
+                const size_t slen = (size_t)(s_end - p);
+                const bool match = (slen == klen + 2u && memcmp(p + 1, key, klen) == 0);
+                const char *v = skip_ws(after + 1, obj_end);
+                if (match) {
+                    *val_start = v;
+                    if (v < obj_end && *v == '"') {
+                        *val_end = skip_json_string(v, obj_end);
+                        return true;
+                    } else if (v < obj_end && (*v == '{' || *v == '[')) {
+                        const char open = *v;
+                        const char close = (open == '{') ? '}' : ']';
+                        int d = 0;
+                        const char *q = v;
+                        while (q < obj_end) {
+                            if (*q == '"') {
+                                q = skip_json_string(q, obj_end);
+                                continue;
+                            }
+                            if (*q == open) ++d;
+                            else if (*q == close) {
+                                --d;
+                                if (d == 0) {
+                                    *val_end = q + 1;
+                                    return true;
+                                }
+                            }
+                            ++q;
+                        }
+                        return false;
+                    } else {
+                        const char *q = v;
+                        while (q < obj_end && *q != ',' && *q != '}' && *q != ']' &&
+                               *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n')
+                            ++q;
+                        *val_end = q;
+                        return true;
+                    }
+                }
+            }
+            p = s_end;
+            continue;
+        }
+        if (*p == '{' || *p == '[') ++depth;
+        else if (*p == '}' || *p == ']') --depth;
+        ++p;
+    }
+    return false;
+}
+
+static bool json_get_string(const char *obj_s, const char *obj_e,
+                            const char *key, char *dst, size_t dst_cap)
+{
+    const char *vs = NULL, *ve = NULL;
+    if (!json_find_key(obj_s, obj_e, key, &vs, &ve))
+        return false;
+    if (ve - vs < 2 || *vs != '"' || *(ve - 1) != '"')
+        return false;
+    size_t out = 0;
+    for (const char *p = vs + 1; p < ve - 1 && out + 1 < dst_cap; ++p) {
+        if (*p == '\\' && p + 1 < ve - 1) {
+            ++p;
+            if (*p == 'n') dst[out++] = ' ';
+            else dst[out++] = *p;
+        } else {
+            dst[out++] = *p;
+        }
+    }
+    dst[out] = '\0';
+    return true;
+}
+
+static bool json_get_u32(const char *obj_s, const char *obj_e,
+                         const char *key, uint32_t *out_val)
+{
+    const char *vs = NULL, *ve = NULL;
+    if (!json_find_key(obj_s, obj_e, key, &vs, &ve) || vs >= ve)
+        return false;
+    uint64_t acc = 0;
+    bool any = false;
+    for (const char *p = vs; p < ve; ++p) {
+        if (*p < '0' || *p > '9')
+            return false;
+        acc = acc * 10u + (uint64_t)(*p - '0');
+        if (acc > UINT32_MAX)
+            return false;
+        any = true;
+    }
+    if (!any)
+        return false;
+    *out_val = (uint32_t)acc;
+    return true;
+}
+
+static bool valid_sha256_hex(char hex[65])
+{
+    if (strlen(hex) != 64u)
+        return false;
+    for (unsigned i = 0; i < 64u; ++i) {
+        const unsigned char c = (unsigned char)hex[i];
+        if (!isxdigit(c))
+            return false;
+        hex[i] = (char)tolower(c);
+    }
+    return true;
+}
+
+static bool safe_filename(const char *name)
+{
+    if (!name || !name[0])
+        return false;
+    if (strstr(name, "..") || strchr(name, '/') || strchr(name, '\\'))
+        return false;
+    return true;
+}
+
+static void parse_entry(const char *parent_s, const char *parent_e,
+                        const char *key, HmbtnOtaEntry *out)
+{
+    memset(out, 0, sizeof *out);
+    const char *es = NULL, *ee = NULL;
+    if (!json_find_key(parent_s, parent_e, key, &es, &ee))
+        return;
+    if (!json_get_string(es, ee, "file", out->file, sizeof out->file) || !safe_filename(out->file))
+        return;
+    if (!json_get_string(es, ee, "sha256", out->sha256, sizeof out->sha256) || !valid_sha256_hex(out->sha256))
+        return;
+    json_get_u32(es, ee, "version", &out->version);
+    out->present = true;
+}
+
+bool hmbtn_ota_parse_manifest(const char *json_text, size_t json_len, HmbtnOtaManifest *out)
+{
+    if (!json_text || json_len < 10u || !out)
+        return false;
+    memset(out, 0, sizeof *out);
+    const char *end = json_text + json_len;
+
+    json_get_string(json_text, end, "versionName", out->version_name, sizeof out->version_name);
+    json_get_string(json_text, end, "changelog", out->changelog, sizeof out->changelog);
+
+    const char *cs = NULL, *ce = NULL;
+    if (json_find_key(json_text, end, "code", &cs, &ce))
+        parse_entry(cs, ce, "windows-x64", &out->win_x64);
+
+    const char *ps = NULL, *pe = NULL;
+    if (json_find_key(json_text, end, "patch", &ps, &pe)) {
+        parse_entry(ps, pe, "id", &out->patch_id);
+        parse_entry(ps, pe, "en", &out->patch_en);
+    }
+
+    return out->win_x64.present && (out->patch_id.present || out->patch_en.present);
+}
+
+/* ---- PS4 Native HTTPS Client (libSceNet + libSceSsl + libSceHttp) ---- */
+
+#ifdef HMBTN_PS4
+
+typedef int32_t (*SslTermFn)(int32_t sslCtxId);
+typedef int32_t (*NetTermFn)(void);
+
+static int32_t ota_ssl_callback(int32_t libsslCtxId, uint32_t verifyErr,
+                                void *const sslCert[], int32_t certNum, void *userArg)
+{
+    (void)libsslCtxId;
+    (void)verifyErr;
+    (void)sslCert;
+    (void)certNum;
+    (void)userArg;
+    /* Accept TLS handshake even if PS4 CA bundle is outdated; SHA-256 validates all payloads. */
+    return 0;
+}
+
+static bool ps4_http_get_buffer(int32_t tmpl_id, const char *url,
+                                uint8_t **out_buf, size_t *out_len,
+                                size_t max_bytes, FILE *log)
+{
+    int32_t conn_id = sceHttpCreateConnectionWithURL(tmpl_id, url, false);
+    if (conn_id < 0) {
+        if (log) fprintf(log, "HMBTN OTA: CreateConnection failed (0x%08x)\n", (unsigned)conn_id);
+        return false;
+    }
+    int32_t req_id = sceHttpCreateRequestWithURL(conn_id, ORBIS_METHOD_GET, url, 0);
+    if (req_id < 0) {
+        if (log) fprintf(log, "HMBTN OTA: CreateRequest failed (0x%08x)\n", (unsigned)req_id);
+        sceHttpDeleteConnection(conn_id);
+        return false;
+    }
+    sceHttpAddRequestHeader(req_id, "Cache-Control", "no-cache", 0);
+
+    int32_t rc = sceHttpSendRequest(req_id, NULL, 0);
+    if (rc < 0) {
+        if (log) fprintf(log, "HMBTN OTA: SendRequest failed (0x%08x)\n", (unsigned)rc);
+        sceHttpDeleteRequest(req_id);
+        sceHttpDeleteConnection(conn_id);
+        return false;
+    }
+
+    int32_t status = 0;
+    rc = sceHttpGetStatusCode(req_id, &status);
+    if (rc < 0 || status != 200) {
+        if (log) fprintf(log, "HMBTN OTA: HTTP status=%d (rc=0x%08x)\n", status, (unsigned)rc);
+        sceHttpDeleteRequest(req_id);
+        sceHttpDeleteConnection(conn_id);
+        return false;
+    }
+
+    size_t cap = 8192u;
+    size_t len = 0;
+    uint8_t *buf = malloc(cap + 1u);
+    if (!buf) {
+        sceHttpDeleteRequest(req_id);
+        sceHttpDeleteConnection(conn_id);
+        return false;
+    }
+
+    bool ok = true;
+    for (;;) {
+        if (len + 4096u > cap) {
+            size_t next = cap * 2u;
+            if (next > max_bytes) next = max_bytes;
+            if (len >= max_bytes) { ok = false; break; }
+            uint8_t *grown = realloc(buf, next + 1u);
+            if (!grown) { ok = false; break; }
+            buf = grown;
+            cap = next;
+        }
+        const uint32_t want = (uint32_t)(cap - len > 4096u ? 4096u : cap - len);
+        int32_t got = sceHttpReadData(req_id, buf + len, want);
+        if (got < 0) {
+            if (log) fprintf(log, "HMBTN OTA: ReadData failed (0x%08x)\n", (unsigned)got);
+            ok = false;
+            break;
+        }
+        if (got == 0)
+            break;
+        len += (size_t)got;
+    }
+
+    sceHttpDeleteRequest(req_id);
+    sceHttpDeleteConnection(conn_id);
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    buf[len] = '\0';
+    *out_buf = buf;
+    *out_len = len;
+    return true;
+}
+
+static bool ps4_http_download_verified(int32_t tmpl_id,
+                                       const char *url,
+                                       const char *dest_path,
+                                       const char *expected_sha256,
+                                       const char *label,
+                                       HmbtnOtaProgressFn progress,
+                                       HmbtnOtaCancelFn is_cancelled,
+                                       void *cb_ctx,
+                                       bool *out_cancelled,
+                                       FILE *log)
+{
+    *out_cancelled = false;
+    char part_path[512];
+    snprintf(part_path, sizeof part_path, "%s.part", dest_path);
+
+    int32_t conn_id = sceHttpCreateConnectionWithURL(tmpl_id, url, false);
+    if (conn_id < 0)
+        return false;
+    int32_t req_id = sceHttpCreateRequestWithURL(conn_id, ORBIS_METHOD_GET, url, 0);
+    if (req_id < 0) {
+        sceHttpDeleteConnection(conn_id);
+        return false;
+    }
+    sceHttpAddRequestHeader(req_id, "Cache-Control", "no-cache", 0);
+
+    if (sceHttpSendRequest(req_id, NULL, 0) < 0) {
+        sceHttpDeleteRequest(req_id);
+        sceHttpDeleteConnection(conn_id);
+        return false;
+    }
+    int32_t status = 0;
+    if (sceHttpGetStatusCode(req_id, &status) < 0 || status != 200) {
+        if (log) fprintf(log, "HMBTN OTA: download %s HTTP status=%d\n", label, status);
+        sceHttpDeleteRequest(req_id);
+        sceHttpDeleteConnection(conn_id);
+        return false;
+    }
+
+    int32_t cl_res = 0;
+    size_t content_len = 0;
+    if (sceHttpGetResponseContentLength(req_id, &cl_res, &content_len) < 0 ||
+        cl_res != ORBIS_HTTP_CONTENTLEN_EXIST) {
+        content_len = 0;
+    }
+
+    FILE *out = fopen(part_path, "wb");
+    uint8_t *chunk = malloc(65536u);
+    if (!out || !chunk) {
+        if (out) fclose(out);
+        free(chunk);
+        sceHttpDeleteRequest(req_id);
+        sceHttpDeleteConnection(conn_id);
+        return false;
+    }
+
+    Sha256Ctx sha;
+    sha256_init(&sha);
+    uint64_t downloaded = 0;
+    int last_pct = -1;
+    bool ok = true;
+
+    for (;;) {
+        if (is_cancelled && is_cancelled(cb_ctx)) {
+            *out_cancelled = true;
+            ok = false;
+            break;
+        }
+        int32_t got = sceHttpReadData(req_id, chunk, 65536u);
+        if (got < 0) {
+            if (log) fprintf(log, "HMBTN OTA: read error on %s (0x%08x)\n", label, (unsigned)got);
+            ok = false;
+            break;
+        }
+        if (got == 0)
+            break;
+        if (fwrite(chunk, 1, (size_t)got, out) != (size_t)got) {
+            ok = false;
+            break;
+        }
+        sha256_update(&sha, chunk, (size_t)got);
+        downloaded += (uint64_t)got;
+
+        if (progress) {
+            int pct = (content_len > 0) ? (int)((downloaded * 100u) / content_len) : 50;
+            if (pct > 100) pct = 100;
+            if (pct != last_pct) {
+                last_pct = pct;
+                char l1[96], l2[96];
+                snprintf(l1, sizeof l1, "DOWNLOADING %s...", label);
+                if (content_len > 0) {
+                    snprintf(l2, sizeof l2, "%.1f / %.1f MB  [O] CANCEL",
+                             (double)downloaded / 1048576.0, (double)content_len / 1048576.0);
+                } else {
+                    snprintf(l2, sizeof l2, "%.1f MB  [O] CANCEL",
+                             (double)downloaded / 1048576.0);
+                }
+                progress(cb_ctx, l1, l2, pct);
+            }
+        }
+    }
+
+    free(chunk);
+    const bool closed_ok = (fclose(out) == 0);
+    sceHttpDeleteRequest(req_id);
+    sceHttpDeleteConnection(conn_id);
+
+    if (!ok || !closed_ok) {
+        remove(part_path);
+        return false;
+    }
+
+    char actual_sha[65];
+    sha256_final_hex(&sha, actual_sha);
+    if (strcmp(actual_sha, expected_sha256) != 0) {
+        if (log) {
+            fprintf(log, "HMBTN OTA: SHA-256 mismatch for %s (got %.16s expected %.16s)\n",
+                    label, actual_sha, expected_sha256);
+            fflush(log);
+        }
+        remove(part_path);
+        return false;
+    }
+
+    remove(dest_path);
+    if (rename(part_path, dest_path) != 0) {
+        if (log) fprintf(log, "HMBTN OTA: rename %s -> %s failed (errno=%d)\n", part_path, dest_path, errno);
+        remove(part_path);
+        return false;
+    }
+    if (log) {
+        fprintf(log, "HMBTN OTA: updated %s (%" PRIu64 " bytes, SHA-256 OK)\n", dest_path, downloaded);
+        fflush(log);
+    }
+    return true;
+}
+
+static bool file_exists_local(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
+                                  uint32_t preferred_variant,
+                                  HmbtnOtaProgressFn progress,
+                                  HmbtnOtaCancelFn is_cancelled,
+                                  void *cb_ctx,
+                                  FILE *log)
+{
+    if (!data_root || !data_root[0])
+        return HMBTN_OTA_SKIPPED_OFFLINE;
+
+    if (progress)
+        progress(cb_ctx, "CHECKING ONLINE UPDATES...", "PRESS [O] TO SKIP & PLAY OFFLINE", 5);
+    if (is_cancelled && is_cancelled(cb_ctx))
+        return HMBTN_OTA_CANCELLED;
+
+    if ((int32_t)sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET) < 0 ||
+        (int32_t)sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_HTTP) < 0 ||
+        (int32_t)sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SSL) < 0) {
+        if (log) fprintf(log, "HMBTN OTA: failed to load NET/HTTP/SSL sysmodules, offline mode\n");
+        return HMBTN_OTA_SKIPPED_OFFLINE;
+    }
+
+    const bool net_inited = (sceNetInit() == 0);
+    int32_t net_pool = sceNetPoolCreate("hmbtn_ota", 16 * 1024, 0);
+    if (net_pool < 0) {
+        if (log) fprintf(log, "HMBTN OTA: sceNetPoolCreate failed (0x%08x), offline mode\n", (unsigned)net_pool);
+        if (net_inited) ((NetTermFn)(uintptr_t)sceNetTerm)();
+        return HMBTN_OTA_SKIPPED_OFFLINE;
+    }
+
+    int32_t ssl_ctx = sceSslInit(SSL_POOLSIZE);
+    if (ssl_ctx < 0) {
+        if (log) fprintf(log, "HMBTN OTA: sceSslInit failed (0x%08x), offline mode\n", (unsigned)ssl_ctx);
+        sceNetPoolDestroy(net_pool);
+        if (net_inited) ((NetTermFn)(uintptr_t)sceNetTerm)();
+        return HMBTN_OTA_SKIPPED_OFFLINE;
+    }
+
+    int32_t http_ctx = sceHttpInit(net_pool, ssl_ctx, LIBHTTP_POOLSIZE);
+    if (http_ctx < 0) {
+        if (log) fprintf(log, "HMBTN OTA: sceHttpInit failed (0x%08x), offline mode\n", (unsigned)http_ctx);
+        ((SslTermFn)(uintptr_t)sceSslTerm)(ssl_ctx);
+        sceNetPoolDestroy(net_pool);
+        if (net_inited) ((NetTermFn)(uintptr_t)sceNetTerm)();
+        return HMBTN_OTA_SKIPPED_OFFLINE;
+    }
+
+    HmbtnOtaResult result = HMBTN_OTA_SKIPPED_OFFLINE;
+    int32_t tmpl_id = sceHttpCreateTemplate(http_ctx, "HarvestMoonBTN-Loader", ORBIS_HTTP_VERSION_1_1, 1);
+    if (tmpl_id >= 0) {
+        sceHttpsSetSslCallback(tmpl_id, ota_ssl_callback, NULL);
+        sceHttpSetResolveTimeOut(tmpl_id, 3u * 1000u * 1000u);
+        sceHttpSetConnectTimeOut(tmpl_id, 4u * 1000u * 1000u);
+        sceHttpSetSendTimeOut(tmpl_id, 5u * 1000u * 1000u);
+
+        uint8_t *json_buf = NULL;
+        size_t json_len = 0;
+        if (ps4_http_get_buffer(tmpl_id, HMBTN_OTA_MANIFEST_URL, &json_buf, &json_len, 256u * 1024u, log)) {
+            HmbtnOtaManifest mf;
+            if (hmbtn_ota_parse_manifest((const char *)json_buf, json_len, &mf)) {
+                if (log) {
+                    fprintf(log, "HMBTN OTA: manifest v%s (dll=b%u id=b%u en=b%u)\n",
+                            mf.version_name, mf.win_x64.version, mf.patch_id.version, mf.patch_en.version);
+                    fflush(log);
+                }
+
+                char en_path[512];
+                snprintf(en_path, sizeof en_path, "%s/patch_en.hmp", data_root);
+                const bool want_en = (preferred_variant == 0u) || file_exists_local(en_path);
+                const bool want_id = (preferred_variant != 0u) || !mf.patch_en.present;
+
+                const struct {
+                    const HmbtnOtaEntry *entry;
+                    const char *local_name;
+                    bool active;
+                } jobs[3] = {
+                    { &mf.win_x64,  "hmgame.dll",   mf.win_x64.present },
+                    { &mf.patch_id, "patch_id.hmp", want_id && mf.patch_id.present },
+                    { &mf.patch_en, "patch_en.hmp", want_en && mf.patch_en.present },
+                };
+
+                bool any_updated = false;
+                bool cancelled = false;
+                for (size_t i = 0; i < 3u; ++i) {
+                    if (!jobs[i].active)
+                        continue;
+                    if (is_cancelled && is_cancelled(cb_ctx)) {
+                        cancelled = true;
+                        break;
+                    }
+                    char dest[512];
+                    snprintf(dest, sizeof dest, "%s/%s", data_root, jobs[i].local_name);
+                    char local_sha[65] = {0};
+                    if (hmbtn_sha256_file_hex(dest, local_sha) &&
+                        strcmp(local_sha, jobs[i].entry->sha256) == 0) {
+                        if (log) fprintf(log, "HMBTN OTA: %s is UP TO DATE (b%u)\n",
+                                         jobs[i].local_name, jobs[i].entry->version);
+                        continue;
+                    }
+
+                    char url[512], label[64];
+                    snprintf(url, sizeof url, "%s%s", HMBTN_OTA_BASE_URL, jobs[i].entry->file);
+                    snprintf(label, sizeof label, "%s (b%u)", jobs[i].local_name, jobs[i].entry->version);
+                    if (progress)
+                        progress(cb_ctx, "UPDATE FOUND!", label, 0);
+
+                    if (ps4_http_download_verified(tmpl_id, url, dest, jobs[i].entry->sha256,
+                                                   label, progress, is_cancelled, cb_ctx,
+                                                   &cancelled, log)) {
+                        any_updated = true;
+                    } else if (cancelled) {
+                        break;
+                    }
+                }
+
+                if (cancelled)
+                    result = HMBTN_OTA_CANCELLED;
+                else
+                    result = any_updated ? HMBTN_OTA_UPDATED : HMBTN_OTA_UP_TO_DATE;
+            } else if (log) {
+                fprintf(log, "HMBTN OTA: failed to parse hmbtn-loader.json\n");
+            }
+            free(json_buf);
+        } else if (log) {
+            fprintf(log, "HMBTN OTA: offline or server unreachable, continuing with local files\n");
+        }
+        sceHttpDeleteTemplate(tmpl_id);
+    }
+
+    sceHttpTerm(http_ctx);
+    ((SslTermFn)(uintptr_t)sceSslTerm)(ssl_ctx);
+    sceNetPoolDestroy(net_pool);
+    if (net_inited)
+        ((NetTermFn)(uintptr_t)sceNetTerm)();
+
+    if (log) fflush(log);
+    return result;
+}
+
+#else
+
+HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
+                                  uint32_t preferred_variant,
+                                  HmbtnOtaProgressFn progress,
+                                  HmbtnOtaCancelFn is_cancelled,
+                                  void *cb_ctx,
+                                  FILE *log)
+{
+    (void)data_root; (void)preferred_variant; (void)progress;
+    (void)is_cancelled; (void)cb_ctx; (void)log;
+    return HMBTN_OTA_SKIPPED_OFFLINE;
+}
+
+#endif
