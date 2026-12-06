@@ -1,0 +1,591 @@
+#include "penyu_host_gpu_internal.h"
+
+enum { OT_END = 0xffffff, OT_MAX_NODES = 200000 };
+
+typedef struct {
+    unsigned x;
+    unsigned y;
+    unsigned clut_x;
+    unsigned clut_y;
+    unsigned depth;
+} Gp0Texture;
+
+static uint32_t read_word(const uint8_t *bytes)
+{
+    return (uint32_t)read_u16_le(bytes) | (uint32_t)read_u16_le(bytes + 2) << 16;
+}
+
+static int signed_coord(uint32_t value)
+{
+    const int coordinate = (int)(value & 0x7ff);
+    return coordinate >= 0x400 ? coordinate - 0x800 : coordinate;
+}
+
+static int min_int(int first, int second)
+{
+    return first < second ? first : second;
+}
+
+static int max_int(int first, int second)
+{
+    return first > second ? first : second;
+}
+
+static unsigned wrap_uv(int coordinate, unsigned mask, unsigned offset)
+{
+    return ((unsigned)coordinate & 255u & ~(mask << 3)) | ((mask & offset) << 3);
+}
+
+static uint16_t sample_texture(const uint16_t *vram, Gp0Texture texture, unsigned u, unsigned v)
+{
+    const uint16_t *line = vram + (texture.y + v) * PENYU_VRAM_WIDTH;
+    if (texture.depth >= 2)
+        return line[(texture.x + u) & VRAM_X_MASK];
+
+    const unsigned bits = 4u << texture.depth;
+    const unsigned per_word = 16 / bits;
+    const uint16_t packed = line[(texture.x + u / per_word) & VRAM_X_MASK];
+    const unsigned index = (packed >> (u % per_word * bits)) & ((1u << bits) - 1);
+    const uint16_t *palette = vram + texture.clut_y * PENYU_VRAM_WIDTH;
+    return palette[(texture.clut_x + index) & VRAM_X_MASK];
+}
+
+static uint16_t modulate(uint16_t texel, uint32_t rgb)
+{
+    uint16_t color = texel & VRAM_MASK_BIT;
+    for (unsigned channel = 0; channel < 3; ++channel) {
+        const unsigned t = texel >> (channel * 5) & 31;
+        const unsigned c = rgb >> (channel * 8) & 255;
+        color |= (uint16_t)(min_int((int)(t * c >> 7), 31) << (channel * 5));
+    }
+    return color;
+}
+
+static uint16_t blend(uint16_t background, uint16_t color, unsigned mode)
+{
+    uint16_t result = color & VRAM_MASK_BIT;
+    for (unsigned shift = 0; shift < 15; shift += 5) {
+        const int back = background >> shift & 31;
+        const int front = color >> shift & 31;
+        int component;
+        switch (mode) {
+        case 0: component = (back + front) >> 1; break;
+        case 1: component = back + front; break;
+        case 2: component = back - front; break;
+        default: component = back + (front >> 2); break;
+        }
+        result |= (uint16_t)(max_int(0, min_int(component, 31)) << shift);
+    }
+    return result;
+}
+
+static void draw_rectangle(PenyuHost *host, const uint8_t *bytes, uint32_t command)
+{
+    static const int fixed_size[] = {0, 1, 8, 16};
+    const PenyuDrawEnv draw = host->draw;
+    const unsigned op = command >> 24;
+    const unsigned mode = op >> 3 & 3;
+    const bool textured = (op & 4) != 0;
+    const uint32_t xy = read_word(bytes + 4);
+    const int x = signed_coord(xy) + draw.offset_x;
+    const int y = signed_coord(xy >> 16) + draw.offset_y;
+    const uint32_t uv = textured ? read_word(bytes + 8) : 0;
+    const uint32_t size = mode == 0 ? read_word(bytes + (textured ? 12 : 8)) : 0;
+    const int width = mode == 0 ? (int)(size & VRAM_X_MASK) : fixed_size[mode];
+    const int height = mode == 0 ? (int)(size >> 16 & VRAM_Y_MASK) : fixed_size[mode];
+    const int margin = penyu_gpu_wide_margin(host);
+    const int wide_width = 320 + margin * 2;
+    const bool wide_clip = margin > 0 && draw.left == 0 && draw.right == 319;
+    const int x_draw = (wide_clip && !textured && x == 0 && width == 320 && height >= 200) ? -margin : x;
+    const int w_draw = (wide_clip && !textured && x == 0 && width == 320 && height >= 200) ? wide_width : width;
+    const int clip_left = wide_clip ? -margin : (int)draw.left;
+    const int clip_right = wide_clip ? (320 + margin) : (min_int(draw.right, VRAM_X_MASK) + 1);
+    const int left = max_int(x_draw, clip_left);
+    const int right = min_int(x_draw + w_draw, clip_right);
+    const int top = max_int(y, draw.top);
+    const int bottom = min_int(y + height, min_int(draw.bottom, VRAM_Y_MASK) + 1);
+    if (left >= right || top >= bottom)
+        return;
+
+    const unsigned page = draw.texture_page;
+    const Gp0Texture texture = {
+        .x = (page & 15) << 6,
+        .y = (page & 16) << 4 | (page >> 2 & 512),
+        .clut_x = uv >> 12 & 0x3f0,
+        .clut_y = uv >> 22,
+        .depth = page >> 7 & 3,
+    };
+    const int u_start = (int)(uv & 255);
+    const int v_start = (int)(uv >> 8 & 255);
+    const int u_step = (page & 0x1000) ? -1 : 1;
+    const int v_step = (page & 0x2000) ? -1 : 1;
+    const bool semi_transparent = (op & 2) != 0;
+    const uint16_t solid = penyu_gpu_rgb555(command);
+    const uint16_t force = host->vram_force_mask_bit ? VRAM_MASK_BIT : 0;
+    const unsigned blend_mode = page >> 5 & 3;
+    uint16_t *vram = penyu_gpu_require_vram(host);
+
+    for (int row = top; row < bottom; ++row) {
+        uint16_t *line = vram + (size_t)row * PENYU_VRAM_WIDTH;
+        uint16_t *wide_line = margin > 0 ? host->wide_vram + (size_t)row * (size_t)wide_width : NULL;
+        const unsigned v = wrap_uv(v_start + (row - y) * v_step, draw.texture_mask_y, draw.texture_offset_y);
+        for (int column = left; column < right; ++column) {
+            const bool in_vram = wide_clip ? (column >= 0 && column < 320) : (column >= 0 && column <= VRAM_X_MASK);
+            const bool in_wide = wide_line != NULL && column >= -margin && column < 320 + margin;
+            uint16_t *primary = in_wide ? (wide_line + column + margin) : (line + column);
+            if (host->vram_skip_masked && (*primary & VRAM_MASK_BIT))
+                continue;
+            uint16_t color = solid;
+            bool mix = semi_transparent;
+            if (textured) {
+                const unsigned u = wrap_uv(u_start + (column - x) * u_step, draw.texture_mask_x, draw.texture_offset_x);
+                const uint16_t texel = sample_texture(vram, texture, u, v);
+                if (!texel)
+                    continue;
+                color = (op & 1) ? texel : modulate(texel, command);
+                mix &= (texel & VRAM_MASK_BIT) != 0;
+            }
+            if (mix)
+                color = blend(*primary, color, blend_mode);
+            const uint16_t out_pixel = color | force;
+            if (in_wide)
+                wide_line[column + margin] = out_pixel;
+            if (in_vram)
+                line[column] = out_pixel;
+        }
+    }
+}
+
+static void set_draw_state(PenyuHost *host, unsigned op, uint32_t word)
+{
+    PenyuDrawEnv *draw = &host->draw;
+    switch (op) {
+    case 0xe1:
+        draw->texture_page = (uint16_t)(word & 0x3fff);
+        break;
+    case 0xe2:
+        draw->texture_mask_x = word & 31;
+        draw->texture_mask_y = word >> 5 & 31;
+        draw->texture_offset_x = word >> 10 & 31;
+        draw->texture_offset_y = word >> 15 & 31;
+        break;
+    case 0xe3:
+        draw->left = word & VRAM_X_MASK;
+        draw->top = word >> 10 & VRAM_Y_MASK;
+        break;
+    case 0xe4:
+        draw->right = word & VRAM_X_MASK;
+        draw->bottom = word >> 10 & VRAM_Y_MASK;
+        break;
+    case 0xe5:
+        draw->offset_x = (int16_t)signed_coord(word);
+        draw->offset_y = (int16_t)signed_coord(word >> 11);
+        break;
+    case 0xe6:
+        host->vram_force_mask_bit = (word & 1) != 0;
+        host->vram_skip_masked = (word & 2) != 0;
+        break;
+    }
+}
+
+typedef struct {
+    int x;
+    int y;
+    uint32_t rgb;
+    int u;
+    int v;
+} Gp0Vertex;
+
+typedef struct {
+    bool smooth;
+    bool textured;
+    bool raw;
+    bool semi;
+    bool dither;
+    unsigned blend_mode;
+    Gp0Texture texture;
+} Gp0Polygon;
+
+static Gp0Vertex vertex(const PenyuDrawEnv *draw, uint32_t xy, uint32_t rgb, uint32_t uv)
+{
+    return (Gp0Vertex){
+        .x = signed_coord(xy) + draw->offset_x,
+        .y = signed_coord(xy >> 16) + draw->offset_y,
+        .rgb = rgb & 0xffffff,
+        .u = uv & 255,
+        .v = uv >> 8 & 255,
+    };
+}
+
+static int dither_at(int x, int y)
+{
+    static const int8_t values[] = {-4, 0, -3, 1, 2, -2, 3, -1, -3, 1, -4, 0, 3, -1, 2, -2};
+    return values[(y & 3) * 4 + (x & 3)];
+}
+
+static uint16_t dither_rgb555(uint32_t rgb, int dither)
+{
+    if (!dither)
+        return penyu_gpu_rgb555(rgb);
+    uint16_t color = 0;
+    for (unsigned channel = 0; channel < 3; ++channel) {
+        const int component = (int)(rgb >> (channel * 8) & 255) + dither;
+        color |= (uint16_t)((max_int(0, min_int(component, 255)) >> 3) << (channel * 5));
+    }
+    return color;
+}
+
+static void write_geometry_pixel(const PenyuHost *host, uint16_t *pixel, uint16_t color, bool semi, unsigned mode)
+{
+    if (host->vram_skip_masked && (*pixel & VRAM_MASK_BIT))
+        return;
+    if (semi)
+        color = blend(*pixel, color, mode);
+    *pixel = color | (host->vram_force_mask_bit ? VRAM_MASK_BIT : 0);
+}
+
+static int edge(Gp0Vertex a, Gp0Vertex b, int x, int y)
+{
+    return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+}
+
+static int edge_bias(Gp0Vertex a, Gp0Vertex b)
+{
+    return b.y < a.y || (b.y == a.y && b.x > a.x) ? 0 : -1;
+}
+
+static uint32_t interpolate_rgb(Gp0Vertex a, Gp0Vertex b, Gp0Vertex c, float wa, float wb, float wc)
+{
+    uint32_t rgb = 0;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        const float component = (float)(b.rgb >> shift & 255) * wb + (float)(a.rgb >> shift & 255) * wa +
+                                (float)(c.rgb >> shift & 255) * wc;
+        rgb |= (uint32_t)component << shift;
+    }
+    return rgb;
+}
+
+static void draw_triangle(PenyuHost *host, const Gp0Polygon *style, Gp0Vertex a, Gp0Vertex b, Gp0Vertex c)
+{
+    const int x0 = min_int(a.x, min_int(b.x, c.x));
+    const int y0 = min_int(a.y, min_int(b.y, c.y));
+    const int x1 = max_int(a.x, max_int(b.x, c.x));
+    const int y1 = max_int(a.y, max_int(b.y, c.y));
+    if (x1 - x0 >= PENYU_VRAM_WIDTH || y1 - y0 >= PENYU_VRAM_BANK_HEIGHT)
+        return;
+    int area = edge(a, b, c.x, c.y);
+    if (!area)
+        return;
+    if (area < 0) {
+        const Gp0Vertex previous = b;
+        b = c;
+        c = previous;
+        area = -area;
+    }
+
+    const PenyuDrawEnv draw = host->draw;
+    const int margin = penyu_gpu_wide_margin(host);
+    const int wide_width = 320 + margin * 2;
+    const bool wide_clip = margin > 0 && draw.left == 0 && draw.right == 319;
+    const int clip_left = wide_clip ? -margin : (int)draw.left;
+    const int clip_right = wide_clip ? (320 + margin) : (min_int(draw.right, VRAM_X_MASK) + 1);
+    const int left = max_int(x0, clip_left);
+    const int top = max_int(y0, draw.top);
+    const int right = min_int(x1, clip_right);
+    const int bottom = min_int(y1, min_int(draw.bottom, VRAM_Y_MASK) + 1);
+    if (left >= right || top >= bottom)
+        return;
+
+    const int bias_a = edge_bias(b, c);
+    const int bias_b = edge_bias(c, a);
+    const int bias_c = edge_bias(a, b);
+    const int step_ea = b.y - c.y;
+    const int step_eb = c.y - a.y;
+    const int step_ec = a.y - b.y;
+    const float inverse_area = 1.0f / (float)area;
+    const bool need_bary = style->smooth || style->textured;
+    const uint16_t flat_rgb555 = penyu_gpu_rgb555(a.rgb);
+    uint16_t *vram = penyu_gpu_require_vram(host);
+    for (int y = top; y < bottom; ++y) {
+        uint16_t *line = vram + (size_t)y * PENYU_VRAM_WIDTH;
+        uint16_t *wide_line = margin > 0 ? host->wide_vram + (size_t)y * (size_t)wide_width : NULL;
+        int ea = edge(b, c, left, y), eb = edge(c, a, left, y), ec = edge(a, b, left, y);
+        bool entered = false;
+        for (int x = left; x < right; ++x, ea += step_ea, eb += step_eb, ec += step_ec) {
+            if (ea + bias_a < 0 || eb + bias_b < 0 || ec + bias_c < 0) {
+                if (entered)
+                    break;
+                continue;
+            }
+            entered = true;
+            uint16_t color;
+            bool semi = style->semi;
+            if (need_bary) {
+                const float wa = (float)ea * inverse_area;
+                const float wb = (float)eb * inverse_area;
+                const float wc = (float)ec * inverse_area;
+                const uint32_t rgb = style->smooth ? interpolate_rgb(a, b, c, wa, wb, wc) : a.rgb;
+                if (style->textured) {
+                    const unsigned u = wrap_uv((int)((float)a.u * wa + (float)b.u * wb + (float)c.u * wc),
+                                               draw.texture_mask_x, draw.texture_offset_x);
+                    const unsigned v = wrap_uv((int)((float)c.v * wc + (float)b.v * wb + (float)a.v * wa),
+                                               draw.texture_mask_y, draw.texture_offset_y);
+                    const uint16_t texel = sample_texture(vram, style->texture, u, v);
+                    if (!texel)
+                        continue;
+                    semi &= (texel & VRAM_MASK_BIT) != 0;
+                    color = style->raw ? texel : modulate(texel, rgb);
+                } else {
+                    color = dither_rgb555(rgb, style->dither ? dither_at(x, y) : 0);
+                }
+            } else {
+                color = flat_rgb555;
+            }
+            if (wide_line && x >= -margin && x < 320 + margin)
+                write_geometry_pixel(host, wide_line + x + margin, color, semi, style->blend_mode);
+            if (wide_clip ? (x >= 0 && x < 320) : (x >= 0 && x <= VRAM_X_MASK))
+                write_geometry_pixel(host, line + x, color, semi, style->blend_mode);
+        }
+    }
+}
+
+static void draw_polygon(PenyuHost *host, const uint8_t *bytes, uint32_t command)
+{
+    const unsigned op = command >> 24;
+    const unsigned count = (op & 8) ? 4 : 3;
+    Gp0Polygon style = {
+        .smooth = (op & 16) != 0,
+        .textured = (op & 4) != 0,
+        .raw = (op & 1) != 0,
+        .semi = (op & 2) != 0,
+    };
+    const uint32_t flat_color = command & 0xffffff;
+    Gp0Vertex vertices[4];
+    unsigned cursor = style.smooth ? 0 : 1;
+    unsigned page = host->draw.texture_page;
+    for (unsigned index = 0; index < count; ++index) {
+        const uint32_t rgb = style.smooth ? read_word(bytes + cursor++ * 4) : flat_color;
+        const uint32_t xy = read_word(bytes + cursor++ * 4);
+        const uint32_t uv = style.textured ? read_word(bytes + cursor++ * 4) : 0;
+        vertices[index] = vertex(&host->draw, xy, rgb, uv);
+        if (style.textured && index == 0) {
+            style.texture.clut_x = uv >> 12 & 0x3f0;
+            style.texture.clut_y = uv >> 22;
+        }
+        if (style.textured && index == 1)
+            page = uv >> 16;
+    }
+    if (style.textured) {
+        host->draw.texture_page = (uint16_t)((host->draw.texture_page & 0x3400) | (page & 0x09ff));
+        style.texture.x = (page & 15) << 6;
+        style.texture.y = (page & 16) << 4 | (page >> 2 & 0x600);
+        style.texture.depth = page >> 7 & 3;
+    }
+    style.blend_mode = page >> 5 & 3;
+    style.dither = style.smooth && (host->draw.texture_page & 0x200) != 0;
+    draw_triangle(host, &style, vertices[0], vertices[1], vertices[2]);
+    if (count == 4)
+        draw_triangle(host, &style, vertices[1], vertices[2], vertices[3]);
+}
+
+static uint32_t line_color(Gp0Vertex first, Gp0Vertex next, int step, int steps)
+{
+    if (!steps || first.rgb == next.rgb)
+        return first.rgb;
+    uint32_t rgb = 0;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        const int a = (int)(first.rgb >> shift & 255);
+        const int b = (int)(next.rgb >> shift & 255);
+        rgb |= (uint32_t)(a + (b - a) * step / steps) << shift;
+    }
+    return rgb;
+}
+
+static void draw_line_segment(PenyuHost *host, Gp0Vertex first, Gp0Vertex next, bool semi)
+{
+    const int dx = next.x - first.x;
+    const int dy = next.y - first.y;
+    const int width = dx < 0 ? -dx : dx;
+    const int height = dy < 0 ? -dy : dy;
+    if (width >= PENYU_VRAM_WIDTH || height >= PENYU_VRAM_BANK_HEIGHT)
+        return;
+
+    const int steps = max_int(width, height);
+    const int bias_x = dx < 0 ? -steps / 2 : steps / 2;
+    const int bias_y = dy < 0 ? -steps / 2 : steps / 2;
+    const PenyuDrawEnv draw = host->draw;
+    const int margin = penyu_gpu_wide_margin(host);
+    const int wide_width = 320 + margin * 2;
+    const bool wide_clip = margin > 0 && draw.left == 0 && draw.right == 319;
+    const int clip_left = wide_clip ? -margin : (int)draw.left;
+    const int right = wide_clip ? (319 + margin) : min_int(draw.right, VRAM_X_MASK);
+    const int bottom = min_int(draw.bottom, VRAM_Y_MASK);
+    uint16_t *vram = penyu_gpu_require_vram(host);
+    for (int step = 0; step <= steps; ++step) {
+        const int x = first.x + (steps ? (step * dx + bias_x) / steps : 0);
+        const int y = first.y + (steps ? (step * dy + bias_y) / steps : 0);
+        if (x < clip_left || x > right || y < draw.top || y > bottom)
+            continue;
+        const uint32_t rgb = line_color(first, next, step, steps);
+        const uint16_t color = dither_rgb555(rgb, (draw.texture_page & 0x200) ? dither_at(x, y) : 0);
+        const unsigned blend_mode = draw.texture_page >> 5 & 3;
+        if (margin > 0 && x >= -margin && x < 320 + margin)
+            write_geometry_pixel(host, host->wide_vram + (size_t)y * (size_t)wide_width + (x + margin),
+                                 color, semi, blend_mode);
+        if (wide_clip ? (x >= 0 && x < 320) : (x >= 0 && x <= VRAM_X_MASK))
+            write_geometry_pixel(host, vram + (size_t)y * PENYU_VRAM_WIDTH + x, color, semi, blend_mode);
+    }
+}
+
+static bool line_terminator(uint32_t word)
+{
+    return (word & 0xf000f000) == 0x50005000;
+}
+
+static void draw_lines(PenyuHost *host, const uint8_t *bytes, uint32_t command, size_t words)
+{
+    const unsigned op = command >> 24;
+    const bool smooth = (op & 16) != 0;
+    const bool polyline = (op & 8) != 0;
+    Gp0Vertex first = vertex(&host->draw, read_word(bytes + 4), command, 0);
+    for (size_t index = 2; index < words;) {
+        const uint32_t candidate = read_word(bytes + index * 4);
+        if (polyline && index > 2 && line_terminator(candidate))
+            break;
+        const uint32_t rgb = smooth ? candidate : first.rgb;
+        if (smooth)
+            ++index;
+        const Gp0Vertex next = vertex(&host->draw, read_word(bytes + index++ * 4), rgb, 0);
+        draw_line_segment(host, first, next, (op & 2) != 0);
+        first = next;
+    }
+}
+
+static size_t line_words(unsigned op, const uint8_t *bytes, size_t available)
+{
+    const unsigned stride = (op & 16) ? 2 : 1;
+    size_t words = 2 + stride;
+    if (!(op & 8))
+        return words;
+    while (words < available) {
+        if (line_terminator(read_word(bytes + words * 4)))
+            return words + 1;
+        if (stride > available - words)
+            wasm_rt_trap(WASM_RT_TRAP_OOB);
+        words += stride;
+    }
+    return words;
+}
+
+static size_t command_words(unsigned opcode, const uint8_t *bytes, size_t available)
+{
+    if (opcode <= 1 || (opcode >= 0xe1 && opcode <= 0xe6))
+        return 1;
+    if (opcode == 2)
+        return 3;
+    if (opcode >= 0x20 && opcode < 0x40) {
+        const unsigned vertices = 3 + ((opcode >> 3) & 1);
+        return vertices * (1 + ((opcode >> 2) & 1)) + ((opcode & 16) ? vertices : 1);
+    }
+    if (opcode >= 0x40 && opcode < 0x60)
+        return line_words(opcode, bytes, available);
+    if (opcode >= 0x60 && opcode <= 0x7f)
+        return 2 + ((opcode >> 2) & 1) + ((opcode & 0x18) == 0);
+    if (opcode >= 0x80 && opcode <= 0x9f)
+        return 4;
+    return 0;
+}
+
+static void execute_command(PenyuHost *host, const uint8_t *bytes, uint32_t word, unsigned op, size_t words)
+{
+    if (op >= 0xe1) {
+        set_draw_state(host, op, word);
+    } else if (op >= 0x80) {
+        penyu_gpu_copy_vram(host, read_word(bytes + 4), read_word(bytes + 8), read_word(bytes + 12));
+    } else if (op >= 0x60) {
+        draw_rectangle(host, bytes, word);
+    } else if (op >= 0x40) {
+        draw_lines(host, bytes, word, words);
+    } else if (op >= 0x20) {
+        draw_polygon(host, bytes, word);
+    } else if (op == 2) {
+        const uint32_t xy = read_word(bytes + 4);
+        const uint32_t size = read_word(bytes + 8);
+        const unsigned width = ((size & VRAM_X_MASK) + 15) & ~15u;
+        penyu_gpu_fill_base(host, (int)(xy & 0x3f0), (int)(xy >> 16 & VRAM_Y_MASK),
+                            width, size >> 16 & VRAM_Y_MASK, penyu_gpu_rgb555(word));
+    }
+}
+
+static void process_packet(PenyuHost *host, const uint8_t *bytes, size_t count, bool execute)
+{
+    for (size_t offset = 0; offset < count;) {
+        const uint8_t *command = bytes + offset * 4;
+        const uint32_t word = read_word(command);
+        const unsigned op = word >> 24;
+        const size_t words = command_words(op, command, count - offset);
+        if (!words) {
+            if (host->diagnostics)
+                fprintf(host->diagnostics, "Unsupported GP0 opcode 0x%02x\n", op);
+            wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+        }
+        if (words > count - offset)
+            wasm_rt_trap(WASM_RT_TRAP_OOB);
+        if (execute)
+            execute_command(host, command, word, op, words);
+        offset += words;
+    }
+}
+
+static uint32_t process_node(PenyuHost *host, PenyuGuestMemory memory, uint32_t offset, bool execute)
+{
+    const uint32_t tag = read_word(guest_span(memory, offset, 4));
+    const size_t count = tag >> 24;
+    if (count != 0) {
+        const uint8_t *bytes = guest_span(memory, offset + 4, count * 4);
+        process_packet(host, bytes, count, execute);
+    }
+    return tag & OT_END;
+}
+
+static void validate_ordering_table(PenyuHost *host, PenyuGuestMemory memory, uint32_t offset)
+{
+    /* Brent cycle detection keeps one anchor and visits each traversed tag once. */
+    uint32_t anchor = offset;
+    unsigned power = 1;
+    unsigned distance = 0;
+    for (unsigned nodes = 0; offset != OT_END; ++nodes) {
+        if (nodes == OT_MAX_NODES)
+            wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+        offset = process_node(host, memory, offset, false);
+        if (offset == anchor)
+            wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+        if (++distance == power) {
+            anchor = offset;
+            power *= 2;
+            distance = 0;
+        }
+    }
+}
+
+void w2c_host_gpu_draw_ot(uint64_t context, uint32_t offset)
+{
+    offset &= OT_END;
+    if (offset == OT_END)
+        return;
+    PenyuHost *host = (PenyuHost *)(uintptr_t)context;
+    const PenyuGuestMemory memory = guest_memory(host);
+    validate_ordering_table(host, memory, offset);
+    while (offset != OT_END)
+        offset = process_node(host, memory, offset, true);
+}
+
+void w2c_host_gpu_command(uint64_t context, uint64_t offset, uint32_t count)
+{
+    if (count == 0 || count > INT32_MAX)
+        return;
+    PenyuHost *host = (PenyuHost *)(uintptr_t)context;
+    const uint8_t *bytes = guest_span(guest_memory(host), (uint32_t)offset, (size_t)count * 4);
+    process_packet(host, bytes, count, false);
+    process_packet(host, bytes, count, true);
+}

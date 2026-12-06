@@ -1,0 +1,1373 @@
+#include "penyu_launcher_video.h"
+
+#include <SDL2/SDL.h>
+#include <orbis/Pad.h>
+#include <orbis/SystemService.h>
+#include <orbis/UserService.h>
+#include <orbis/VideoOut.h>
+#include <orbis/libkernel.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    vout_width = 1280,
+    vout_height = 720,
+    vout_buffer_count = 3,
+    fallback_width = 1920,
+    fallback_height = 1080,
+    max_output_width = 1920,
+    fps_log_interval_us = 5000000,
+    fps_hud_interval_us = 500000,
+    stick_low_threshold = 64,
+    stick_high_threshold = 192,
+    wide_frame_grace = 16,
+};
+
+typedef enum {
+    SCREEN_WIDE_16_9 = 0,
+    SCREEN_STRETCH_16_9 = 1,
+    SCREEN_NORMAL_4_3 = 2,
+    SCREEN_MODE_COUNT = 3,
+} ScreenMode;
+
+enum {
+    MENU_PAGE_MAIN = 0,
+    MENU_PAGE_CHEATS = 1,
+    MAIN_ITEM_COUNT = 7,
+    CHEAT_ITEM_COUNT = 9,
+};
+
+struct PenyuLauncherVideo {
+    PenyuHost *host;
+    /* Direct triple-buffered sceVideoOut state (preferred fast path) */
+    int32_t vout_handle;
+    OrbisKernelEqueue flip_queue;
+    off_t vout_phy_addr;
+    uint8_t *vout_map_addr;
+    size_t vout_mem_size;
+    size_t vout_buf_stride_bytes;
+    uint32_t *vout_buffers[vout_buffer_count];
+    int vout_curr;
+    uint8_t vout_clear_mask;
+    bool vout_active;
+    bool flip_queue_created;
+    bool vout_registered;
+    /* SDL fallback path */
+    SDL_Window *window;
+    SDL_Surface *surface;
+    SDL_Renderer *renderer;
+    SDL_Texture *texture;
+    int texture_width;
+    int texture_height;
+    bool video_initialized;
+    /* Input & telemetry */
+    int32_t pad_handle;
+    bool user_service_owned;
+    bool pad_owned;
+    bool frame_error_logged;
+    bool fps_started;
+    unsigned int fps_frames;
+    uint64_t fps_start_us;
+    bool hud_fps_started;
+    unsigned int hud_fps_frames;
+    uint64_t hud_fps_start_us;
+    double live_fps;
+    /* Fast blitting buffers (L1-friendly row_buf prevents WC reads) */
+    uint32_t *frame_buf;
+    uint32_t *rgb555_lut;
+    uint32_t row_buf[max_output_width];
+    uint16_t x_lut[max_output_width];
+    int x_lut_src_w;
+    int x_lut_dst_w;
+    SDL_Rect last_dest;
+    bool last_dest_valid;
+    uint8_t r_shift;
+    uint8_t g_shift;
+    uint8_t b_shift;
+    uint32_t a_mask;
+    /* Menu & settings state */
+    PenyuLauncherMenuCallbacks callbacks;
+    uint32_t raw_held;
+    bool swallow_until_release;
+    bool menu_visible;
+    int menu_page;
+    int menu_cursor;
+    int screen_mode;
+    bool show_fps;
+    int volume_percent;
+    bool english;
+    int cheat_feedback_row;
+    unsigned int cheat_feedback_frames;
+};
+
+static FILE *diagnostics(const PenyuLauncherVideo *video) {
+    return video->host->diagnostics ? video->host->diagnostics : stderr;
+}
+
+static uint32_t pack_rgb(const PenyuLauncherVideo *video, uint8_t r, uint8_t g, uint8_t b) {
+    return video->a_mask | ((uint32_t)r << video->r_shift) |
+           ((uint32_t)g << video->g_shift) | ((uint32_t)b << video->b_shift);
+}
+
+static uint32_t blend_pixel(const PenyuLauncherVideo *video, uint32_t dst,
+                            uint8_t sr, uint8_t sg, uint8_t sb, unsigned int alpha) {
+    const unsigned int inv = 255u - alpha;
+    const uint8_t dr = (uint8_t)((dst >> video->r_shift) & 0xffu);
+    const uint8_t dg = (uint8_t)((dst >> video->g_shift) & 0xffu);
+    const uint8_t db = (uint8_t)((dst >> video->b_shift) & 0xffu);
+    const uint8_t r = (uint8_t)((sr * alpha + dr * inv) / 255u);
+    const uint8_t g = (uint8_t)((sg * alpha + dg * inv) / 255u);
+    const uint8_t b = (uint8_t)((sb * alpha + db * inv) / 255u);
+    return pack_rgb(video, r, g, b);
+}
+
+static void init_pixel_format_shifts(PenyuLauncherVideo *video, uint8_t rs, uint8_t gs,
+                                     uint8_t bs, uint32_t amask) {
+    video->r_shift = rs;
+    video->g_shift = gs;
+    video->b_shift = bs;
+    video->a_mask = amask;
+    if (video->rgb555_lut) {
+        for (uint32_t i = 0; i < 32768u; ++i) {
+            const uint32_t r5 = i & 31u;
+            const uint32_t g5 = (i >> 5u) & 31u;
+            const uint32_t b5 = (i >> 10u) & 31u;
+            const uint8_t r8 = (uint8_t)((r5 << 3u) | (r5 >> 2u));
+            const uint8_t g8 = (uint8_t)((g5 << 3u) | (g5 >> 2u));
+            const uint8_t b8 = (uint8_t)((b5 << 3u) | (b5 >> 2u));
+            video->rgb555_lut[i] = pack_rgb(video, r8, g8, b8);
+        }
+    }
+}
+
+static void apply_screen_mode(PenyuLauncherVideo *video) {
+    if (!video || !video->host) {
+        return;
+    }
+    if (video->screen_mode == SCREEN_WIDE_16_9 && video->host->wide_vram &&
+        video->host->wide_vram_word_count >= PENYU_WIDE_VRAM_WORDS) {
+        video->host->config.widescreen_margin = PENYU_WIDE_MARGIN;
+    } else {
+        video->host->config.widescreen_margin = 0;
+    }
+    video->vout_clear_mask = (uint8_t)((1u << vout_buffer_count) - 1u);
+    video->last_dest_valid = false;
+}
+
+static void apply_volume(PenyuLauncherVideo *video) {
+    if (!video) {
+        return;
+    }
+    if (video->host) {
+        video->host->config.music_muted = (video->volume_percent <= 0);
+    }
+    if (video->callbacks.set_volume) {
+        video->callbacks.set_volume(video->callbacks.context, video->volume_percent);
+    }
+}
+
+static void save_settings(const PenyuLauncherVideo *video) {
+    if (!video || !video->callbacks.settings_path || !video->callbacks.settings_path[0]) {
+        return;
+    }
+    FILE *file = fopen(video->callbacks.settings_path, "w");
+    if (!file) {
+        return;
+    }
+    fprintf(file, "screen=%d\nfps=%d\nvolume=%d\nlang=%d\n",
+            video->screen_mode, video->show_fps ? 1 : 0,
+            video->volume_percent, video->english ? 1 : 0);
+    fclose(file);
+}
+
+static void load_settings(PenyuLauncherVideo *video) {
+    if (!video || !video->callbacks.settings_path || !video->callbacks.settings_path[0]) {
+        return;
+    }
+    FILE *file = fopen(video->callbacks.settings_path, "r");
+    if (!file) {
+        return;
+    }
+    char line[64];
+    while (fgets(line, sizeof line, file)) {
+        int val = 0;
+        if (sscanf(line, "screen=%d", &val) == 1 && val >= 0 && val < SCREEN_MODE_COUNT) {
+            video->screen_mode = val;
+        } else if (sscanf(line, "fps=%d", &val) == 1) {
+            video->show_fps = (val != 0);
+        } else if (sscanf(line, "volume=%d", &val) == 1 && val >= 0 && val <= 100) {
+            video->volume_percent = (val / 20) * 20;
+        } else if (sscanf(line, "lang=%d", &val) == 1) {
+            video->english = (val != 0);
+        }
+    }
+    fclose(file);
+    apply_screen_mode(video);
+    apply_volume(video);
+}
+
+/* Compact 5x7 uppercase/symbol bitmap font (each byte = 5-bit row, MSB = left). */
+static const uint8_t *glyph_5x7(char ch) {
+    static const uint8_t blank[7] = {0, 0, 0, 0, 0, 0, 0};
+    if (ch >= 'a' && ch <= 'z') {
+        ch = (char)(ch - 'a' + 'A');
+    }
+    switch (ch) {
+    case 'A': { static const uint8_t g[7] = {0x0e,0x11,0x11,0x1f,0x11,0x11,0x11}; return g; }
+    case 'B': { static const uint8_t g[7] = {0x1e,0x11,0x11,0x1e,0x11,0x11,0x1e}; return g; }
+    case 'C': { static const uint8_t g[7] = {0x0e,0x11,0x10,0x10,0x10,0x11,0x0e}; return g; }
+    case 'D': { static const uint8_t g[7] = {0x1e,0x11,0x11,0x11,0x11,0x11,0x1e}; return g; }
+    case 'E': { static const uint8_t g[7] = {0x1f,0x10,0x10,0x1e,0x10,0x10,0x1f}; return g; }
+    case 'F': { static const uint8_t g[7] = {0x1f,0x10,0x10,0x1e,0x10,0x10,0x10}; return g; }
+    case 'G': { static const uint8_t g[7] = {0x0e,0x11,0x10,0x17,0x11,0x11,0x0f}; return g; }
+    case 'H': { static const uint8_t g[7] = {0x11,0x11,0x11,0x1f,0x11,0x11,0x11}; return g; }
+    case 'I': { static const uint8_t g[7] = {0x0e,0x04,0x04,0x04,0x04,0x04,0x0e}; return g; }
+    case 'J': { static const uint8_t g[7] = {0x07,0x02,0x02,0x02,0x12,0x12,0x0c}; return g; }
+    case 'K': { static const uint8_t g[7] = {0x11,0x12,0x14,0x18,0x14,0x12,0x11}; return g; }
+    case 'L': { static const uint8_t g[7] = {0x10,0x10,0x10,0x10,0x10,0x10,0x1f}; return g; }
+    case 'M': { static const uint8_t g[7] = {0x11,0x1b,0x15,0x15,0x11,0x11,0x11}; return g; }
+    case 'N': { static const uint8_t g[7] = {0x11,0x19,0x15,0x13,0x11,0x11,0x11}; return g; }
+    case 'O': { static const uint8_t g[7] = {0x0e,0x11,0x11,0x11,0x11,0x11,0x0e}; return g; }
+    case 'P': { static const uint8_t g[7] = {0x1e,0x11,0x11,0x1e,0x10,0x10,0x10}; return g; }
+    case 'Q': { static const uint8_t g[7] = {0x0e,0x11,0x11,0x11,0x15,0x12,0x0d}; return g; }
+    case 'R': { static const uint8_t g[7] = {0x1e,0x11,0x11,0x1e,0x14,0x12,0x11}; return g; }
+    case 'S': { static const uint8_t g[7] = {0x0f,0x10,0x10,0x0e,0x01,0x01,0x1e}; return g; }
+    case 'T': { static const uint8_t g[7] = {0x1f,0x04,0x04,0x04,0x04,0x04,0x04}; return g; }
+    case 'U': { static const uint8_t g[7] = {0x11,0x11,0x11,0x11,0x11,0x11,0x0e}; return g; }
+    case 'V': { static const uint8_t g[7] = {0x11,0x11,0x11,0x11,0x11,0x0a,0x04}; return g; }
+    case 'W': { static const uint8_t g[7] = {0x11,0x11,0x11,0x15,0x15,0x1b,0x11}; return g; }
+    case 'X': { static const uint8_t g[7] = {0x11,0x11,0x0a,0x04,0x0a,0x11,0x11}; return g; }
+    case 'Y': { static const uint8_t g[7] = {0x11,0x11,0x0a,0x04,0x04,0x04,0x04}; return g; }
+    case 'Z': { static const uint8_t g[7] = {0x1f,0x01,0x02,0x04,0x08,0x10,0x1f}; return g; }
+    case '0': { static const uint8_t g[7] = {0x0e,0x11,0x13,0x15,0x19,0x11,0x0e}; return g; }
+    case '1': { static const uint8_t g[7] = {0x04,0x0c,0x04,0x04,0x04,0x04,0x0e}; return g; }
+    case '2': { static const uint8_t g[7] = {0x0e,0x11,0x01,0x06,0x08,0x10,0x1f}; return g; }
+    case '3': { static const uint8_t g[7] = {0x1e,0x01,0x01,0x0e,0x01,0x01,0x1e}; return g; }
+    case '4': { static const uint8_t g[7] = {0x02,0x06,0x0a,0x12,0x1f,0x02,0x02}; return g; }
+    case '5': { static const uint8_t g[7] = {0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e}; return g; }
+    case '6': { static const uint8_t g[7] = {0x0e,0x10,0x1e,0x11,0x11,0x11,0x0e}; return g; }
+    case '7': { static const uint8_t g[7] = {0x1f,0x01,0x02,0x04,0x08,0x08,0x08}; return g; }
+    case '8': { static const uint8_t g[7] = {0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e}; return g; }
+    case '9': { static const uint8_t g[7] = {0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c}; return g; }
+    case ':': { static const uint8_t g[7] = {0x00,0x04,0x04,0x00,0x04,0x04,0x00}; return g; }
+    case '.': { static const uint8_t g[7] = {0x00,0x00,0x00,0x00,0x00,0x0c,0x0c}; return g; }
+    case ',': { static const uint8_t g[7] = {0x00,0x00,0x00,0x00,0x04,0x04,0x08}; return g; }
+    case '+': { static const uint8_t g[7] = {0x00,0x04,0x04,0x1f,0x04,0x04,0x00}; return g; }
+    case '-': { static const uint8_t g[7] = {0x00,0x00,0x00,0x1f,0x00,0x00,0x00}; return g; }
+    case '/': { static const uint8_t g[7] = {0x01,0x02,0x02,0x04,0x08,0x08,0x10}; return g; }
+    case '%': { static const uint8_t g[7] = {0x19,0x19,0x02,0x04,0x08,0x13,0x13}; return g; }
+    case '<': { static const uint8_t g[7] = {0x02,0x04,0x08,0x10,0x08,0x04,0x02}; return g; }
+    case '>': { static const uint8_t g[7] = {0x08,0x04,0x02,0x01,0x02,0x04,0x08}; return g; }
+    case '!': { static const uint8_t g[7] = {0x04,0x04,0x04,0x04,0x04,0x00,0x04}; return g; }
+    case '&': { static const uint8_t g[7] = {0x0c,0x12,0x14,0x08,0x15,0x12,0x0d}; return g; }
+    case '[': { static const uint8_t g[7] = {0x0e,0x08,0x08,0x08,0x08,0x08,0x0e}; return g; }
+    case ']': { static const uint8_t g[7] = {0x0e,0x02,0x02,0x02,0x02,0x02,0x0e}; return g; }
+    case '(': { static const uint8_t g[7] = {0x02,0x04,0x08,0x08,0x08,0x04,0x02}; return g; }
+    case ')': { static const uint8_t g[7] = {0x08,0x04,0x02,0x02,0x02,0x04,0x08}; return g; }
+    case '_': { static const uint8_t g[7] = {0x00,0x00,0x00,0x00,0x00,0x00,0x1f}; return g; }
+    case '=': { static const uint8_t g[7] = {0x00,0x00,0x1f,0x00,0x1f,0x00,0x00}; return g; }
+    default:  return blank;
+    }
+}
+
+static void draw_rect_alpha(const PenyuLauncherVideo *video, uint32_t *buf, int bw, int bh,
+                            int x, int y, int w, int h,
+                            uint8_t r, uint8_t g, uint8_t b, unsigned int alpha) {
+    const int x0 = x < 0 ? 0 : x;
+    const int y0 = y < 0 ? 0 : y;
+    const int x1 = (x + w > bw) ? bw : (x + w);
+    const int y1 = (y + h > bh) ? bh : (y + h);
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    const uint32_t solid = pack_rgb(video, r, g, b);
+    for (int row = y0; row < y1; ++row) {
+        uint32_t *line = buf + (size_t)row * (size_t)bw;
+        if (alpha >= 255u) {
+            for (int col = x0; col < x1; ++col) {
+                line[col] = solid;
+            }
+        } else {
+            for (int col = x0; col < x1; ++col) {
+                line[col] = blend_pixel(video, line[col], r, g, b, alpha);
+            }
+        }
+    }
+}
+
+static void draw_border(const PenyuLauncherVideo *video, uint32_t *buf, int bw, int bh,
+                        int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+    draw_rect_alpha(video, buf, bw, bh, x, y, w, 1, r, g, b, 255u);
+    draw_rect_alpha(video, buf, bw, bh, x, y + h - 1, w, 1, r, g, b, 255u);
+    draw_rect_alpha(video, buf, bw, bh, x, y, 1, h, r, g, b, 255u);
+    draw_rect_alpha(video, buf, bw, bh, x + w - 1, y, 1, h, r, g, b, 255u);
+}
+
+static void draw_text(const PenyuLauncherVideo *video, uint32_t *buf, int bw, int bh,
+                      int x, int y, const char *text, uint8_t r, uint8_t g, uint8_t b) {
+    const uint32_t fg = pack_rgb(video, r, g, b);
+    const uint32_t shadow = pack_rgb(video, 10, 12, 16);
+    int cx = x;
+    for (const char *p = text; *p; ++p, cx += 6) {
+        const uint8_t *rows = glyph_5x7(*p);
+        for (int gy = 0; gy < 7; ++gy) {
+            const int py = y + gy;
+            if (py < 0 || py >= bh) {
+                continue;
+            }
+            const uint8_t bits = rows[gy];
+            for (int gx = 0; gx < 5; ++gx) {
+                if ((bits & (0x10u >> gx)) == 0) {
+                    continue;
+                }
+                const int px = cx + gx;
+                if (px + 1 >= 0 && px + 1 < bw && py + 1 < bh) {
+                    buf[(size_t)(py + 1) * (size_t)bw + (size_t)(px + 1)] = shadow;
+                }
+                if (px >= 0 && px < bw) {
+                    buf[(size_t)py * (size_t)bw + (size_t)px] = fg;
+                }
+            }
+        }
+    }
+}
+
+static void draw_text_right(const PenyuLauncherVideo *video, uint32_t *buf, int bw, int bh,
+                            int right_x, int y, const char *text, uint8_t r, uint8_t g, uint8_t b) {
+    const int width = (int)strlen(text) * 6;
+    draw_text(video, buf, bw, bh, right_x - width, y, text, r, g, b);
+}
+
+static void draw_fps_hud(const PenyuLauncherVideo *video, uint32_t *buf, int bw, int bh) {
+    if (!video->show_fps) {
+        return;
+    }
+    char label[24];
+    snprintf(label, sizeof label, "FPS: %.1f", video->live_fps);
+    const int pad_w = (int)strlen(label) * 6 + 8;
+    draw_rect_alpha(video, buf, bw, bh, 6, 6, pad_w, 13, 12, 16, 22, 200u);
+    draw_border(video, buf, bw, bh, 6, 6, pad_w, 13, 90, 210, 110);
+    draw_text(video, buf, bw, bh, 10, 9, label, 130, 255, 140);
+}
+
+static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, int bw, int bh) {
+    if (!video->menu_visible) {
+        return;
+    }
+    const bool en = video->english;
+    const int item_count = (video->menu_page == MENU_PAGE_MAIN) ? MAIN_ITEM_COUNT : CHEAT_ITEM_COUNT;
+    const int box_w = bw >= 320 ? 286 : (bw - 16);
+    const int row_h = 15;
+    const int header_h = 20;
+    const int footer_h = 16;
+    const int box_h = header_h + item_count * row_h + footer_h + 10;
+    const int bx = (bw - box_w) / 2;
+    const int by = (bh - box_h) / 2;
+
+    draw_rect_alpha(video, buf, bw, bh, 0, 0, bw, bh, 0, 0, 0, 96u);
+    draw_rect_alpha(video, buf, bw, bh, bx, by, box_w, box_h, 16, 22, 34, 232u);
+    draw_border(video, buf, bw, bh, bx, by, box_w, box_h, 230, 190, 90);
+    draw_rect_alpha(video, buf, bw, bh, bx + 1, by + 1, box_w - 2, header_h - 2, 34, 52, 78, 240u);
+
+    const char *title = (video->menu_page == MENU_PAGE_MAIN)
+        ? (en ? "HMBTN MENU - PS4" : "MENU HMBTN - PS4")
+        : (en ? "HMBTN CHEATS" : "MENU CHEAT HMBTN");
+    draw_text(video, buf, bw, bh, bx + 10, by + 7, title, 255, 225, 120);
+
+    const int list_y = by + header_h + 4;
+    if (video->menu_page == MENU_PAGE_MAIN) {
+        const char *screen_val = "";
+        switch (video->screen_mode) {
+        case SCREEN_WIDE_16_9:    screen_val = en ? "< WIDE 16:9 >" : "< LEBAR 16:9 >"; break;
+        case SCREEN_STRETCH_16_9: screen_val = en ? "< FULL 16:9 >" : "< PENUH 16:9 >"; break;
+        default:                  screen_val = "< NORMAL 4:3 >"; break;
+        }
+        char vol_val[24];
+        if (video->volume_percent <= 0) {
+            snprintf(vol_val, sizeof vol_val, en ? "< MUTED >" : "< SENYAP >");
+        } else {
+            snprintf(vol_val, sizeof vol_val, "< %d%% >", video->volume_percent);
+        }
+        const char *labels[MAIN_ITEM_COUNT] = {
+            en ? "SCREEN" : "LAYAR",
+            en ? "SHOW FPS" : "TAMPILKAN FPS",
+            "VOLUME",
+            en ? "CHEATS" : "CHEAT",
+            en ? "LANGUAGE" : "BAHASA MENU",
+            en ? "RESUME GAME" : "LANJUTKAN GAME",
+            en ? "QUIT GAME" : "KELUAR GAME",
+        };
+        const char *values[MAIN_ITEM_COUNT] = {
+            screen_val,
+            video->show_fps ? (en ? "< ON >" : "< NYALA >") : (en ? "< OFF >" : "< MATI >"),
+            vol_val,
+            ">",
+            en ? "< ENGLISH >" : "< INDONESIA >",
+            "",
+            "",
+        };
+        for (int i = 0; i < MAIN_ITEM_COUNT; ++i) {
+            const int ry = list_y + i * row_h;
+            const bool sel = (i == video->menu_cursor);
+            if (sel) {
+                draw_rect_alpha(video, buf, bw, bh, bx + 6, ry - 1, box_w - 12, row_h - 1,
+                                60, 108, 168, 220u);
+            }
+            draw_text(video, buf, bw, bh, bx + 12, ry + 3, labels[i],
+                      sel ? 255 : 220, sel ? 245 : 225, sel ? 160 : 235);
+            if (values[i][0]) {
+                draw_text_right(video, buf, bw, bh, bx + box_w - 12, ry + 3, values[i],
+                                sel ? 140 : 170, sel ? 255 : 210, sel ? 170 : 240);
+            }
+        }
+    } else {
+        const uint32_t enabled = video->host->config.enabled_cheats;
+        const char *labels[CHEAT_ITEM_COUNT] = {
+            en ? "INFINITE STAMINA" : "STAMINA PENUH",
+            en ? "FREEZE TIME" : "WAKTU BERHENTI",
+            "+50.000 G",
+            en ? "+100 LUMBER" : "+100 KAYU",
+            en ? "MAX WATER & TOOLS" : "ALAT & SIRAM PENUH",
+            en ? "+100 FODDER & FEED" : "+100 PAKAN TERNAK",
+            en ? "MAX VILLAGER HEARTS" : "HATI PENDUDUK PENUH",
+            en ? "MAX ANIMAL HEARTS" : "HATI HEWAN PENUH",
+            en ? "BACK" : "KEMBALI",
+        };
+        for (int i = 0; i < CHEAT_ITEM_COUNT; ++i) {
+            const int ry = list_y + i * row_h;
+            const bool sel = (i == video->menu_cursor);
+            if (sel) {
+                draw_rect_alpha(video, buf, bw, bh, bx + 6, ry - 1, box_w - 12, row_h - 1,
+                                60, 108, 168, 220u);
+            }
+            draw_text(video, buf, bw, bh, bx + 12, ry + 3, labels[i],
+                      sel ? 255 : 220, sel ? 245 : 225, sel ? 160 : 235);
+            if (i == 0 || i == 1) {
+                const bool on = (enabled & (1u << i)) != 0u;
+                const char *tag = on ? (en ? "[ON]" : "[NYALA]") : (en ? "[OFF]" : "[MATI]");
+                draw_text_right(video, buf, bw, bh, bx + box_w - 12, ry + 3, tag,
+                                on ? 120 : 170, on ? 255 : 170, on ? 130 : 185);
+            } else if (i < 8) {
+                const bool flashed = video->cheat_feedback_frames > 0 && video->cheat_feedback_row == i;
+                const char *tag = flashed ? "[OK!]" : (en ? "[APPLY]" : "[PAKAI]");
+                draw_text_right(video, buf, bw, bh, bx + box_w - 12, ry + 3, tag,
+                                flashed ? 120 : 240, flashed ? 255 : 205, flashed ? 130 : 110);
+            }
+        }
+    }
+
+    const char *footer = en
+        ? "DPAD:MOVE  X:OK  O:BACK  L3+R3:CLOSE"
+        : "DPAD:PILIH X:OK  O:KEMBALI L3+R3:TUTUP";
+    draw_text(video, buf, bw, bh, bx + 10, by + box_h - 12, footer, 175, 190, 210);
+}
+
+static void menu_step_main(PenyuLauncherVideo *video, uint32_t pressed) {
+    const int delta = (pressed & PORT_BASE_BUTTON_RIGHT) ? 1
+                    : ((pressed & PORT_BASE_BUTTON_LEFT) ? -1 : 0);
+    const bool ok = (pressed & PORT_BASE_BUTTON_CROSS) != 0u;
+
+    if ((pressed & PORT_BASE_BUTTON_UP) != 0u) {
+        video->menu_cursor = (video->menu_cursor + MAIN_ITEM_COUNT - 1) % MAIN_ITEM_COUNT;
+        return;
+    }
+    if ((pressed & PORT_BASE_BUTTON_DOWN) != 0u) {
+        video->menu_cursor = (video->menu_cursor + 1) % MAIN_ITEM_COUNT;
+        return;
+    }
+    if ((pressed & PORT_BASE_BUTTON_CIRCLE) != 0u) {
+        video->menu_visible = false;
+        video->swallow_until_release = true;
+        return;
+    }
+    if (delta == 0 && !ok) {
+        return;
+    }
+
+    const int step = delta != 0 ? delta : 1;
+    switch (video->menu_cursor) {
+    case 0:
+        video->screen_mode = (video->screen_mode + SCREEN_MODE_COUNT + step) % SCREEN_MODE_COUNT;
+        apply_screen_mode(video);
+        save_settings(video);
+        break;
+    case 1:
+        video->show_fps = !video->show_fps;
+        save_settings(video);
+        break;
+    case 2:
+        if (delta < 0) {
+            video->volume_percent = video->volume_percent <= 0 ? 100 : video->volume_percent - 20;
+        } else {
+            video->volume_percent = video->volume_percent >= 100 ? 0 : video->volume_percent + 20;
+        }
+        apply_volume(video);
+        save_settings(video);
+        break;
+    case 3:
+        if (ok || delta > 0) {
+            video->menu_page = MENU_PAGE_CHEATS;
+            video->menu_cursor = 0;
+        }
+        break;
+    case 4:
+        video->english = !video->english;
+        save_settings(video);
+        break;
+    case 5:
+        if (ok) {
+            video->menu_visible = false;
+            video->swallow_until_release = true;
+        }
+        break;
+    case 6:
+        if (ok) {
+            save_settings(video);
+            if (video->callbacks.request_quit) {
+                video->callbacks.request_quit(video->callbacks.context);
+            }
+            _Exit(0);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void menu_step_cheats(PenyuLauncherVideo *video, uint32_t pressed) {
+    static const uint32_t cheat_bits[8] = {
+        0x0001u, 0x0002u, 0x0100u, 0x0200u,
+        0x0400u, 0x0800u, 0x1000u, 0x2000u,
+    };
+
+    if ((pressed & PORT_BASE_BUTTON_UP) != 0u) {
+        video->menu_cursor = (video->menu_cursor + CHEAT_ITEM_COUNT - 1) % CHEAT_ITEM_COUNT;
+        return;
+    }
+    if ((pressed & PORT_BASE_BUTTON_DOWN) != 0u) {
+        video->menu_cursor = (video->menu_cursor + 1) % CHEAT_ITEM_COUNT;
+        return;
+    }
+    if ((pressed & PORT_BASE_BUTTON_CIRCLE) != 0u) {
+        video->menu_page = MENU_PAGE_MAIN;
+        video->menu_cursor = 3;
+        return;
+    }
+    const bool activate = (pressed & (PORT_BASE_BUTTON_CROSS | PORT_BASE_BUTTON_LEFT |
+                                      PORT_BASE_BUTTON_RIGHT)) != 0u;
+    if (!activate) {
+        return;
+    }
+    if (video->menu_cursor == 8) {
+        video->menu_page = MENU_PAGE_MAIN;
+        video->menu_cursor = 3;
+        return;
+    }
+    if (video->menu_cursor == 0 || video->menu_cursor == 1) {
+        video->host->config.enabled_cheats ^= cheat_bits[video->menu_cursor];
+    } else if (video->menu_cursor >= 2 && video->menu_cursor < 8 &&
+               (pressed & PORT_BASE_BUTTON_CROSS) != 0u) {
+        video->host->config.pending_cheats |= cheat_bits[video->menu_cursor];
+        video->cheat_feedback_row = video->menu_cursor;
+        video->cheat_feedback_frames = 90;
+    }
+}
+
+static void open_pad(PenyuLauncherVideo *video) {
+    video->user_service_owned = sceUserServiceInitialize(NULL) == 0;
+
+    int32_t user_id;
+    if (sceUserServiceGetInitialUser(&user_id) < 0) {
+        fprintf(diagnostics(video), "Penyu could not obtain the PS4 pad user\n");
+        return;
+    }
+
+    scePadInit();
+    video->pad_handle = scePadOpen(user_id, 0, 0, NULL);
+    video->pad_owned = video->pad_handle >= 0;
+    if (!video->pad_owned) {
+        video->pad_handle = scePadGetHandle(user_id, 0, 0);
+    }
+    if (video->pad_handle < 0) {
+        fprintf(diagnostics(video), "Penyu could not open the PS4 pad (0x%08x)\n",
+                (unsigned int)video->pad_handle);
+    }
+}
+
+static uint32_t map_pad_state(const OrbisPadData *pad) {
+    static const struct {
+        uint32_t ps4;
+        uint32_t port;
+    } mapping[] = {
+        {ORBIS_PAD_BUTTON_UP, PORT_BASE_BUTTON_UP},
+        {ORBIS_PAD_BUTTON_DOWN, PORT_BASE_BUTTON_DOWN},
+        {ORBIS_PAD_BUTTON_LEFT, PORT_BASE_BUTTON_LEFT},
+        {ORBIS_PAD_BUTTON_RIGHT, PORT_BASE_BUTTON_RIGHT},
+        {ORBIS_PAD_BUTTON_CROSS, PORT_BASE_BUTTON_CROSS},
+        {ORBIS_PAD_BUTTON_CIRCLE, PORT_BASE_BUTTON_CIRCLE},
+        {ORBIS_PAD_BUTTON_SQUARE, PORT_BASE_BUTTON_SQUARE},
+        {ORBIS_PAD_BUTTON_TRIANGLE, PORT_BASE_BUTTON_TRIANGLE},
+        {ORBIS_PAD_BUTTON_L1, PORT_BASE_BUTTON_L1},
+        {ORBIS_PAD_BUTTON_R1, PORT_BASE_BUTTON_R1},
+        {ORBIS_PAD_BUTTON_L2, PORT_BASE_BUTTON_L2},
+        {ORBIS_PAD_BUTTON_R2, PORT_BASE_BUTTON_R2},
+        {ORBIS_PAD_BUTTON_L3, PORT_BASE_BUTTON_L3},
+        {ORBIS_PAD_BUTTON_R3, PORT_BASE_BUTTON_R3},
+        {ORBIS_PAD_BUTTON_OPTIONS, PORT_BASE_BUTTON_OPTIONS},
+        {ORBIS_PAD_BUTTON_TOUCH_PAD, PORT_BASE_BUTTON_TOUCH_PAD},
+    };
+    uint32_t held = 0;
+    for (size_t i = 0; i < sizeof(mapping) / sizeof(mapping[0]); ++i) {
+        if ((pad->buttons & mapping[i].ps4) != 0u) {
+            held |= mapping[i].port;
+        }
+    }
+    if (pad->leftStick.x < stick_low_threshold) {
+        held |= PORT_BASE_BUTTON_LEFT;
+    } else if (pad->leftStick.x > stick_high_threshold) {
+        held |= PORT_BASE_BUTTON_RIGHT;
+    }
+    if (pad->leftStick.y < stick_low_threshold) {
+        held |= PORT_BASE_BUTTON_UP;
+    } else if (pad->leftStick.y > stick_high_threshold) {
+        held |= PORT_BASE_BUTTON_DOWN;
+    }
+    return held;
+}
+
+static bool menu_chord_triggered(uint32_t held, uint32_t pressed) {
+    const uint32_t primary = PORT_BASE_BUTTON_L3 | PORT_BASE_BUTTON_R3;
+    const uint32_t secondary = PORT_BASE_BUTTON_L1 | PORT_BASE_BUTTON_R1 | PORT_BASE_BUTTON_TOUCH_PAD;
+    if ((held & primary) == primary && (pressed & primary) != 0u) {
+        return true;
+    }
+    if ((held & secondary) == secondary && (pressed & secondary) != 0u) {
+        return true;
+    }
+    return false;
+}
+
+static void poll_input(void *context) {
+    PenyuLauncherVideo *video = context;
+    if (video->video_initialized) {
+        SDL_PumpEvents();
+    }
+    OrbisPadData pad = {0};
+    uint32_t held = 0;
+    if (video->pad_handle >= 0 && scePadReadState(video->pad_handle, &pad) >= 0 && pad.connected) {
+        held = map_pad_state(&pad);
+    }
+
+    const uint32_t previous_raw = video->raw_held;
+    const uint32_t pressed_raw = held & ~previous_raw;
+    video->raw_held = held;
+
+    if (video->cheat_feedback_frames > 0) {
+        --video->cheat_feedback_frames;
+    }
+
+    if (menu_chord_triggered(held, pressed_raw)) {
+        video->menu_visible = !video->menu_visible;
+        if (video->menu_visible) {
+            video->menu_page = MENU_PAGE_MAIN;
+            video->menu_cursor = 0;
+        } else {
+            video->swallow_until_release = true;
+        }
+        video->host->input = (PortBaseInputState){0};
+        return;
+    }
+
+    if (video->menu_visible) {
+        if (video->menu_page == MENU_PAGE_MAIN) {
+            menu_step_main(video, pressed_raw);
+        } else {
+            menu_step_cheats(video, pressed_raw);
+        }
+        video->host->input = (PortBaseInputState){0};
+        return;
+    }
+
+    if (video->swallow_until_release) {
+        if (held == 0u) {
+            video->swallow_until_release = false;
+        }
+        video->host->input = (PortBaseInputState){0};
+        return;
+    }
+
+    const uint32_t previous_game = video->host->input.held;
+    video->host->input = (PortBaseInputState){
+        .held = held,
+        .pressed = held & ~previous_game,
+        .released = previous_game & ~held,
+    };
+}
+
+static SDL_Rect fit_rectangle(SDL_Rect bounds, int width, int height) {
+    int fitted_width = bounds.w;
+    int fitted_height = bounds.h;
+    if ((int64_t)bounds.w * height <= (int64_t)bounds.h * width) {
+        fitted_height = (int)((int64_t)bounds.w * height / width);
+    } else {
+        fitted_width = (int)((int64_t)bounds.h * width / height);
+    }
+    return (SDL_Rect){
+        bounds.x + (bounds.w - fitted_width) / 2,
+        bounds.y + (bounds.h - fitted_height) / 2,
+        fitted_width,
+        fitted_height,
+    };
+}
+
+static void convert_row_standard(const PenyuLauncherVideo *video, const uint16_t *row,
+                                 uint32_t *out, PenyuDisplayEnv display) {
+    if (!display.rgb24) {
+        const uint32_t *lut = video->rgb555_lut;
+        for (int x = 0; x < display.width; ++x) {
+            const uint16_t px = row[(unsigned int)(display.x + x) % PENYU_VRAM_WIDTH];
+            out[x] = lut[px & 0x7fffu];
+        }
+        return;
+    }
+
+    const uint8_t *bytes = (const uint8_t *)row;
+    const unsigned int row_bytes = PENYU_VRAM_WIDTH * sizeof(*row);
+    for (int x = 0; x < display.width; ++x) {
+        const unsigned int offset = (unsigned int)(display.x * 2 + x * 3);
+        const uint8_t red = bytes[offset % row_bytes];
+        const uint8_t green = bytes[(offset + 1u) % row_bytes];
+        const uint8_t blue = bytes[(offset + 2u) % row_bytes];
+        out[x] = pack_rgb(video, red, green, blue);
+    }
+}
+
+static bool wide_frame_active(const PenyuLauncherVideo *video, PenyuDisplayEnv display) {
+    if (video->screen_mode != SCREEN_WIDE_16_9 || display.rgb24 ||
+        display.x != 0 || display.width != 320 || !video->host->wide_vram ||
+        video->host->config.widescreen_margin != PENYU_WIDE_MARGIN ||
+        video->host->wide_vram_word_count < PENYU_WIDE_VRAM_WORDS) {
+        return false;
+    }
+    const uint32_t world = video->host->config.world_frame;
+    const uint32_t frame = video->host->video.frame_no;
+    return world != 0u && frame >= world && (frame - world) <= wide_frame_grace;
+}
+
+static void build_frame_buffer(PenyuLauncherVideo *video, PenyuDisplayEnv display,
+                               bool has_frame, int *out_w, int *out_h) {
+    if (!has_frame) {
+        const int w = 320;
+        const int h = 240;
+        memset(video->frame_buf, 0, (size_t)w * (size_t)h * sizeof(uint32_t));
+        *out_w = w;
+        *out_h = h;
+        return;
+    }
+
+    const uint32_t *lut = video->rgb555_lut;
+    if (wide_frame_active(video, display)) {
+        const int w = PENYU_WIDE_WIDTH;
+        const int h = display.height;
+        for (int y = 0; y < h; ++y) {
+            const unsigned int sy = (unsigned int)(display.y + y) % PENYU_VRAM_BANK_HEIGHT;
+            const uint16_t *src = video->host->wide_vram + (size_t)sy * (size_t)w;
+            uint32_t *dst = video->frame_buf + (size_t)y * (size_t)w;
+            for (int x = 0; x < w; ++x) {
+                dst[x] = lut[src[x] & 0x7fffu];
+            }
+        }
+        *out_w = w;
+        *out_h = h;
+        return;
+    }
+
+    const int w = display.width;
+    const int h = display.height;
+    for (int y = 0; y < h; ++y) {
+        const unsigned int sy = (unsigned int)(display.y + y) % PENYU_VRAM_BANK_HEIGHT;
+        const uint16_t *src = video->host->vram + (size_t)sy * PENYU_VRAM_WIDTH;
+        uint32_t *dst = video->frame_buf + (size_t)y * (size_t)w;
+        convert_row_standard(video, src, dst, display);
+    }
+    *out_w = w;
+    *out_h = h;
+}
+
+static SDL_Rect choose_dest_rect(const PenyuLauncherVideo *video, int out_w, int out_h,
+                                 int src_w, int src_h) {
+    const SDL_Rect full = {0, 0, out_w, out_h};
+    if (video->screen_mode == SCREEN_NORMAL_4_3) {
+        return fit_rectangle(full, src_w, src_h);
+    }
+    return full;
+}
+
+static void update_x_lut(PenyuLauncherVideo *video, int src_w, int dst_w) {
+    if (video->x_lut_src_w == src_w && video->x_lut_dst_w == dst_w) {
+        return;
+    }
+    for (int dx = 0; dx < dst_w; ++dx) {
+        video->x_lut[dx] = (uint16_t)(((int64_t)dx * src_w) / dst_w);
+    }
+    video->x_lut_src_w = src_w;
+    video->x_lut_dst_w = dst_w;
+}
+
+static bool blit_to_vout(PenyuLauncherVideo *video, int src_w, int src_h) {
+    const SDL_Rect dest = choose_dest_rect(video, vout_width, vout_height, src_w, src_h);
+    if (dest.w <= 0 || dest.h <= 0 || dest.w > max_output_width) {
+        return false;
+    }
+
+    /* Non-blocking triple buffer: wait only if 2 flips are already queued so curr is free. */
+    while (sceVideoOutIsFlipPending(video->vout_handle) >= (vout_buffer_count - 1)) {
+        int out = 0;
+        OrbisKernelEvent ev;
+        sceKernelWaitEqueue(video->flip_queue, &ev, 1, &out, NULL);
+    }
+
+    const int buf_idx = video->vout_curr;
+    uint32_t *fb = video->vout_buffers[buf_idx];
+    const uint8_t bit = (uint8_t)(1u << buf_idx);
+
+    if (!video->last_dest_valid ||
+        video->last_dest.x != dest.x || video->last_dest.y != dest.y ||
+        video->last_dest.w != dest.w || video->last_dest.h != dest.h) {
+        video->vout_clear_mask = (uint8_t)((1u << vout_buffer_count) - 1u);
+        video->last_dest = dest;
+        video->last_dest_valid = true;
+    }
+
+    if ((video->vout_clear_mask & bit) != 0u) {
+        if (dest.x > 0 || dest.y > 0 || dest.w < vout_width || dest.h < vout_height) {
+            memset(fb, 0, (size_t)vout_width * (size_t)vout_height * sizeof(uint32_t));
+        }
+        video->vout_clear_mask &= (uint8_t)~bit;
+    }
+
+    update_x_lut(video, src_w, dest.w);
+    const uint16_t *xlut = video->x_lut;
+    uint32_t *row_buf = video->row_buf;
+    const size_t row_bytes = (size_t)dest.w * sizeof(uint32_t);
+    int prev_sy = -1;
+
+    /* Build each unique row once in L1-cached row_buf, then burst-write into WC_GARLIC. */
+    for (int dy = 0; dy < dest.h; ++dy) {
+        const int sy = (int)(((int64_t)dy * src_h) / dest.h);
+        if (sy != prev_sy) {
+            const uint32_t *src_row = video->frame_buf + (size_t)sy * (size_t)src_w;
+            for (int dx = 0; dx < dest.w; ++dx) {
+                row_buf[dx] = src_row[xlut[dx]];
+            }
+            prev_sy = sy;
+        }
+        uint32_t *dst_row = fb + (size_t)(dest.y + dy) * vout_width + dest.x;
+        memcpy(dst_row, row_buf, row_bytes);
+    }
+
+    const int32_t rc = sceVideoOutSubmitFlip(video->vout_handle, buf_idx,
+                                             ORBIS_VIDEO_OUT_FLIP_VSYNC, 0);
+    video->vout_curr = (buf_idx + 1) % vout_buffer_count;
+    return rc >= 0;
+}
+
+static bool blit_to_surface(PenyuLauncherVideo *video, int src_w, int src_h) {
+    SDL_Surface *surf = video->surface;
+    if (!surf || !surf->pixels || surf->format->BytesPerPixel != 4) {
+        return false;
+    }
+    const SDL_Rect dest = choose_dest_rect(video, surf->w, surf->h, src_w, src_h);
+    if (dest.w <= 0 || dest.h <= 0 || dest.w > max_output_width) {
+        return false;
+    }
+
+    if (!video->last_dest_valid ||
+        video->last_dest.x != dest.x || video->last_dest.y != dest.y ||
+        video->last_dest.w != dest.w || video->last_dest.h != dest.h) {
+        if (dest.x > 0 || dest.y > 0 || dest.w < surf->w || dest.h < surf->h) {
+            SDL_FillRect(surf, NULL, 0);
+        }
+        video->last_dest = dest;
+        video->last_dest_valid = true;
+    }
+
+    update_x_lut(video, src_w, dest.w);
+    uint8_t *base = (uint8_t *)surf->pixels;
+    const size_t pitch = (size_t)surf->pitch;
+    const size_t row_bytes = (size_t)dest.w * sizeof(uint32_t);
+    int prev_sy = -1;
+    uint32_t *prev_dst = NULL;
+
+    for (int dy = 0; dy < dest.h; ++dy) {
+        const int sy = (int)(((int64_t)dy * src_h) / dest.h);
+        uint32_t *dst_row = (uint32_t *)(base + (size_t)(dest.y + dy) * pitch) + dest.x;
+        if (sy == prev_sy && prev_dst) {
+            memcpy(dst_row, prev_dst, row_bytes);
+            continue;
+        }
+        const uint32_t *src_row = video->frame_buf + (size_t)sy * (size_t)src_w;
+        const uint16_t *xlut = video->x_lut;
+        for (int dx = 0; dx < dest.w; ++dx) {
+            dst_row[dx] = src_row[xlut[dx]];
+        }
+        prev_sy = sy;
+        prev_dst = dst_row;
+    }
+    return SDL_UpdateWindowSurface(video->window) == 0;
+}
+
+static bool blit_to_renderer(PenyuLauncherVideo *video, int src_w, int src_h) {
+    if (!video->renderer) {
+        return false;
+    }
+    if (!video->texture || video->texture_width != src_w || video->texture_height != src_h) {
+        SDL_Texture *tex = SDL_CreateTexture(video->renderer, SDL_PIXELFORMAT_ARGB8888,
+                                             SDL_TEXTUREACCESS_STREAMING, src_w, src_h);
+        if (!tex) {
+            return false;
+        }
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_NONE);
+        if (video->texture) {
+            SDL_DestroyTexture(video->texture);
+        }
+        video->texture = tex;
+        video->texture_width = src_w;
+        video->texture_height = src_h;
+    }
+    if (SDL_UpdateTexture(video->texture, NULL, video->frame_buf, src_w * (int)sizeof(uint32_t)) != 0) {
+        return false;
+    }
+    int out_w = fallback_width;
+    int out_h = fallback_height;
+    SDL_GetRendererOutputSize(video->renderer, &out_w, &out_h);
+    const SDL_Rect dest = choose_dest_rect(video, out_w, out_h, src_w, src_h);
+    if (dest.x > 0 || dest.y > 0 || dest.w < out_w || dest.h < out_h) {
+        SDL_RenderClear(video->renderer);
+    }
+    if (SDL_RenderCopy(video->renderer, video->texture, NULL, &dest) != 0) {
+        return false;
+    }
+    SDL_RenderPresent(video->renderer);
+    return true;
+}
+
+static void record_presentation(PenyuLauncherVideo *video) {
+    const uint64_t now = video->host->video.ops.now_us(video);
+    if (!video->hud_fps_started) {
+        video->hud_fps_started = true;
+        video->hud_fps_start_us = now;
+    } else {
+        ++video->hud_fps_frames;
+        const uint64_t hud_elapsed = now - video->hud_fps_start_us;
+        if (hud_elapsed >= fps_hud_interval_us) {
+            video->live_fps = (double)video->hud_fps_frames * 1000000.0 / (double)hud_elapsed;
+            video->hud_fps_frames = 0;
+            video->hud_fps_start_us = now;
+        }
+    }
+
+    if (!video->fps_started) {
+        video->fps_started = true;
+        video->fps_start_us = now;
+        return;
+    }
+    ++video->fps_frames;
+    const uint64_t elapsed_us = now - video->fps_start_us;
+    if (elapsed_us >= fps_log_interval_us) {
+        const double seconds = (double)elapsed_us / 1000000.0;
+        FILE *log = diagnostics(video);
+        fprintf(log, "HMBTN PS4 presented %u frames in %.3f s (%.2f FPS)\n",
+                video->fps_frames, seconds, video->fps_frames / seconds);
+        fflush(log);
+        video->fps_frames = 0;
+        video->fps_start_us = now;
+    }
+}
+
+static void present(void *context, bool enabled) {
+    PenyuLauncherVideo *video = context;
+    const PenyuDisplayEnv display = video->host->display;
+    const bool valid_display = display.width > 0 && display.width <= PENYU_VRAM_WIDTH &&
+                               display.height > 0 && display.height <= PENYU_VRAM_BANK_HEIGHT;
+    const bool has_vram = video->host->vram &&
+                          video->host->vram_word_count >= PENYU_VRAM_WIDTH * PENYU_VRAM_BANK_HEIGHT;
+    const bool has_frame = enabled && valid_display && has_vram;
+
+    int src_w = 320;
+    int src_h = 240;
+    build_frame_buffer(video, display, has_frame, &src_w, &src_h);
+    draw_fps_hud(video, video->frame_buf, src_w, src_h);
+    draw_menu_overlay(video, video->frame_buf, src_w, src_h);
+
+    bool rendered;
+    if (video->vout_active) {
+        rendered = blit_to_vout(video, src_w, src_h);
+    } else if (video->surface) {
+        rendered = blit_to_surface(video, src_w, src_h);
+    } else {
+        rendered = blit_to_renderer(video, src_w, src_h);
+    }
+    if (!rendered && !video->frame_error_logged) {
+        fprintf(diagnostics(video), "HMBTN could not render the PS4 frame\n");
+        fflush(diagnostics(video));
+        video->frame_error_logged = true;
+    }
+    if (rendered && has_frame) {
+        record_presentation(video);
+    }
+}
+
+static bool open_direct_vout(PenyuLauncherVideo *video) {
+    const int32_t handle = sceVideoOutOpen(ORBIS_VIDEO_USER_MAIN, ORBIS_VIDEO_OUT_BUS_MAIN, 0, NULL);
+    if (handle < 0) {
+        return false;
+    }
+    video->vout_handle = handle;
+
+    if (sceKernelCreateEqueue(&video->flip_queue, "hmbtnFlipQ") != 0 ||
+        sceVideoOutAddFlipEvent(video->flip_queue, handle, NULL) != 0) {
+        return false;
+    }
+    video->flip_queue_created = true;
+
+    const size_t align = 1024u * 1024u;
+    const size_t raw_buf = (size_t)vout_width * (size_t)vout_height * sizeof(uint32_t);
+    const size_t stride = (raw_buf + align - 1u) & ~(align - 1u);
+    const size_t total = stride * vout_buffer_count;
+
+    if (sceKernelAllocateDirectMemory(0, ORBIS_KERNEL_MAIN_DMEM_SIZE, total, align,
+                                      ORBIS_KERNEL_WC_GARLIC, &video->vout_phy_addr) != 0) {
+        return false;
+    }
+    video->vout_mem_size = total;
+    video->vout_buf_stride_bytes = stride;
+
+    if (sceKernelMapDirectMemory((void **)&video->vout_map_addr, total,
+                                 ORBIS_KERNEL_PROT_CPU_RW | ORBIS_KERNEL_PROT_GPU_RW,
+                                 0, video->vout_phy_addr, align) != 0) {
+        return false;
+    }
+
+    void *addrs[vout_buffer_count];
+    for (int i = 0; i < vout_buffer_count; ++i) {
+        video->vout_buffers[i] = (uint32_t *)(video->vout_map_addr + (size_t)i * stride);
+        memset(video->vout_buffers[i], 0, raw_buf);
+        addrs[i] = video->vout_buffers[i];
+    }
+
+    OrbisVideoOutBufferAttribute attr;
+    memset(&attr, 0, sizeof attr);
+    sceVideoOutSetBufferAttribute(&attr,
+                                  ORBIS_VIDEO_OUT_PIXEL_FORMAT_A8B8G8R8_SRGB,
+                                  ORBIS_VIDEO_OUT_TILING_MODE_LINEAR,
+                                  ORBIS_VIDEO_OUT_ASPECT_RATIO_16_9,
+                                  vout_width, vout_height, vout_width);
+    if (sceVideoOutRegisterBuffers(handle, 0, addrs, vout_buffer_count, &attr) != 0) {
+        return false;
+    }
+    video->vout_registered = true;
+    sceVideoOutSetFlipRate(handle, ORBIS_VIDEO_OUT_FLIP_60HZ);
+    video->vout_active = true;
+    video->vout_clear_mask = (uint8_t)((1u << vout_buffer_count) - 1u);
+    /* A8B8G8R8_SRGB on little-endian: R=bits 0..7, G=8..15, B=16..23, A=24..31 */
+    init_pixel_format_shifts(video, 0, 8, 16, 0xff000000u);
+    sceSystemServiceHideSplashScreen();
+    return true;
+}
+
+static void close_direct_vout(PenyuLauncherVideo *video) {
+    if (video->vout_registered && video->vout_handle >= 0) {
+        sceVideoOutUnregisterBuffers(video->vout_handle, 0);
+        video->vout_registered = false;
+    }
+    if (video->vout_map_addr && video->vout_mem_size > 0) {
+        sceKernelMunmap(video->vout_map_addr, video->vout_mem_size);
+        video->vout_map_addr = NULL;
+    }
+    if (video->vout_mem_size > 0) {
+        sceKernelReleaseDirectMemory(video->vout_phy_addr, video->vout_mem_size);
+        video->vout_mem_size = 0;
+    }
+    if (video->flip_queue_created) {
+        sceKernelDeleteEqueue(video->flip_queue);
+        video->flip_queue_created = false;
+    }
+    if (video->vout_handle >= 0) {
+        sceVideoOutClose(video->vout_handle);
+        video->vout_handle = -1;
+    }
+    video->vout_active = false;
+}
+
+static void log_display(const PenyuLauncherVideo *video) {
+    FILE *log = diagnostics(video);
+    if (video->vout_active) {
+        fprintf(log, "HMBTN PS4 display %dx%d via direct VideoOut (triple-buffer wide=%u)\n",
+                vout_width, vout_height, (unsigned int)video->host->config.widescreen_margin);
+        fflush(log);
+        return;
+    }
+    if (video->surface) {
+        fprintf(log, "HMBTN PS4 display %dx%d via SDL surface (wide=%u)\n",
+                video->surface->w, video->surface->h,
+                (unsigned int)video->host->config.widescreen_margin);
+        fflush(log);
+        return;
+    }
+    SDL_RendererInfo info = {0};
+    int width = fallback_width;
+    int height = fallback_height;
+    if (video->renderer && SDL_GetRendererInfo(video->renderer, &info) == 0 &&
+        SDL_GetRendererOutputSize(video->renderer, &width, &height) == 0) {
+        fprintf(log, "HMBTN PS4 display %dx%d via %s (wide=%u)\n",
+                width, height, info.name ? info.name : "SDL",
+                (unsigned int)video->host->config.widescreen_margin);
+        fflush(log);
+    }
+}
+
+void penyu_launcher_video_set_menu_callbacks(PenyuLauncherVideo *video,
+                                             const PenyuLauncherMenuCallbacks *callbacks) {
+    if (!video || !callbacks) {
+        return;
+    }
+    video->callbacks = *callbacks;
+    load_settings(video);
+    apply_screen_mode(video);
+    apply_volume(video);
+}
+
+PenyuLauncherVideo *penyu_launcher_video_open(PenyuHost *host) {
+    if (!host) {
+        return NULL;
+    }
+    PenyuLauncherVideo *video = calloc(1, sizeof(*video));
+    if (!video) {
+        return NULL;
+    }
+    video->host = host;
+    video->vout_handle = -1;
+    video->pad_handle = -1;
+    video->screen_mode = SCREEN_WIDE_16_9;
+    video->volume_percent = 100;
+
+    video->frame_buf = calloc((size_t)PENYU_VRAM_WIDTH * PENYU_VRAM_BANK_HEIGHT, sizeof(uint32_t));
+    video->rgb555_lut = calloc(32768u, sizeof(uint32_t));
+    if (!video->frame_buf || !video->rgb555_lut) {
+        goto fail;
+    }
+
+    /* Try fast triple-buffered 1280x720 direct sceVideoOut first. */
+    if (!open_direct_vout(video)) {
+        close_direct_vout(video);
+        if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
+            goto fail;
+        }
+        video->video_initialized = true;
+        video->window = SDL_CreateWindow("HMBTN", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                                         fallback_width, fallback_height, 0);
+        if (!video->window) {
+            goto fail;
+        }
+        video->surface = SDL_GetWindowSurface(video->window);
+        if (video->surface && video->surface->format && video->surface->format->BytesPerPixel == 4) {
+            init_pixel_format_shifts(video, video->surface->format->Rshift,
+                                     video->surface->format->Gshift,
+                                     video->surface->format->Bshift,
+                                     video->surface->format->Amask);
+        } else {
+            video->surface = NULL;
+            video->renderer = SDL_CreateRenderer(video->window, -1, SDL_RENDERER_ACCELERATED);
+            if (!video->renderer) {
+                video->renderer = SDL_CreateRenderer(video->window, -1, 0);
+            }
+            if (!video->renderer || SDL_SetRenderDrawColor(video->renderer, 0, 0, 0, 255) != 0) {
+                goto fail;
+            }
+            init_pixel_format_shifts(video, 16, 8, 0, 0xff000000u);
+        }
+    }
+
+    apply_screen_mode(video);
+
+    if (!penyu_host_video_init_ps4(&host->video, video, poll_input, present)) {
+        fprintf(diagnostics(video), "HMBTN could not initialize the PS4 VBlank clock\n");
+        penyu_launcher_video_close(video);
+        return NULL;
+    }
+    open_pad(video);
+    log_display(video);
+    return video;
+
+fail:
+    fprintf(diagnostics(video), "HMBTN could not open the PS4 display\n");
+    penyu_launcher_video_close(video);
+    return NULL;
+}
+
+static void draw_wrapped_text(const PenyuLauncherVideo *video, uint32_t *buf, int bw, int bh,
+                              int x, int *y, int max_chars, const char *text,
+                              uint8_t r, uint8_t g, uint8_t b) {
+    if (!text || !text[0]) {
+        return;
+    }
+    char line[64];
+    if (max_chars > (int)(sizeof line - 1)) {
+        max_chars = (int)(sizeof line - 1);
+    }
+    const char *p = text;
+    while (*p) {
+        int len = 0;
+        while (p[len] && p[len] != '\n' && len < max_chars) {
+            ++len;
+        }
+        int take = len;
+        if (p[len] && p[len] != '\n' && len == max_chars) {
+            int back = len - 1;
+            while (back > 0 && p[back] != ' ' && p[back] != '/') {
+                --back;
+            }
+            if (back > max_chars / 3) {
+                take = (p[back] == '/') ? (back + 1) : back;
+            }
+        }
+        memcpy(line, p, (size_t)take);
+        line[take] = '\0';
+        draw_text(video, buf, bw, bh, x, *y, line, r, g, b);
+        *y += 11;
+        p += take;
+        if (*p == ' ' || *p == '\n') {
+            ++p;
+        }
+    }
+}
+
+static void present_status_frame(PenyuLauncherVideo *video,
+                                 const char *title,
+                                 const char *line1,
+                                 const char *line2,
+                                 const char *line3,
+                                 const char *footer,
+                                 int percent) {
+    if (!video || !video->frame_buf) {
+        return;
+    }
+    const int w = 320;
+    const int h = 240;
+    const uint32_t bg = pack_rgb(video, 10, 16, 26);
+    for (int i = 0; i < w * h; ++i) {
+        video->frame_buf[i] = bg;
+    }
+    draw_rect_alpha(video, video->frame_buf, w, h, 14, 16, w - 28, h - 32, 18, 28, 42, 255u);
+    draw_border(video, video->frame_buf, w, h, 14, 16, w - 28, h - 32, 85, 195, 125);
+    draw_rect_alpha(video, video->frame_buf, w, h, 15, 17, w - 30, 22, 24, 52, 46, 255u);
+    draw_text(video, video->frame_buf, w, h, 24, 24, title ? title : "HMBTN LAUNCHER", 145, 255, 165);
+
+    int y = 50;
+    draw_wrapped_text(video, video->frame_buf, w, h, 24, &y, 44, line1, 235, 245, 255);
+    y += 4;
+    draw_wrapped_text(video, video->frame_buf, w, h, 24, &y, 44, line2, 200, 225, 210);
+    y += 4;
+    draw_wrapped_text(video, video->frame_buf, w, h, 24, &y, 44, line3, 185, 205, 225);
+
+    if (percent >= 0) {
+        int clamped = percent > 100 ? 100 : percent;
+        const int bx = 24;
+        const int by = h - 54;
+        const int bw = w - 48;
+        const int bh = 14;
+        draw_rect_alpha(video, video->frame_buf, w, h, bx, by, bw, bh, 12, 18, 28, 255u);
+        draw_border(video, video->frame_buf, w, h, bx, by, bw, bh, 90, 210, 130);
+        const int fill = ((bw - 4) * clamped) / 100;
+        if (fill > 0) {
+            draw_rect_alpha(video, video->frame_buf, w, h, bx + 2, by + 2, fill, bh - 4, 80, 215, 120, 255u);
+        }
+        char pct_buf[16];
+        snprintf(pct_buf, sizeof pct_buf, "%d%%", clamped);
+        draw_text_right(video, video->frame_buf, w, h, bx + bw, by - 11, pct_buf, 160, 255, 175);
+    }
+
+    if (footer && footer[0]) {
+        draw_text(video, video->frame_buf, w, h, 24, h - 32, footer, 255, 220, 110);
+    }
+
+    if (video->vout_active) {
+        blit_to_vout(video, w, h);
+    } else if (video->surface) {
+        blit_to_surface(video, w, h);
+    } else {
+        blit_to_renderer(video, w, h);
+    }
+}
+
+void penyu_launcher_video_show_status(PenyuLauncherVideo *video,
+                                      const char *title,
+                                      const char *line1,
+                                      const char *line2,
+                                      const char *line3,
+                                      int percent) {
+    present_status_frame(video, title, line1, line2, line3, NULL, percent);
+}
+
+int penyu_launcher_video_wait_prompt(PenyuLauncherVideo *video,
+                                     const char *title,
+                                     const char *line1,
+                                     const char *line2,
+                                     const char *line3,
+                                     const char *footer) {
+    if (!video) {
+        return 0;
+    }
+    uint32_t prev = 0xffffffffu;
+    for (;;) {
+        present_status_frame(video, title, line1, line2, line3, footer, -1);
+        OrbisPadData pad = {0};
+        uint32_t held = 0;
+        if (video->pad_handle >= 0 && scePadReadState(video->pad_handle, &pad) >= 0 && pad.connected) {
+            held = map_pad_state(&pad);
+        }
+        const uint32_t pressed = held & ~prev;
+        prev = held;
+        if (pressed & PORT_BASE_BUTTON_CROSS) {
+            return 1;
+        }
+        if (pressed & PORT_BASE_BUTTON_CIRCLE) {
+            return 0;
+        }
+        sceKernelUsleep(33000u);
+    }
+}
+
+void penyu_launcher_video_close(PenyuLauncherVideo *video) {
+    if (!video) {
+        return;
+    }
+    if (video->host->video.context == video) {
+        video->host->video = (PenyuHostVideo){0};
+        video->host->input = (PortBaseInputState){0};
+    }
+    if (video->pad_owned) {
+        scePadClose(video->pad_handle);
+    }
+    if (video->user_service_owned) {
+        sceUserServiceTerminate();
+    }
+    close_direct_vout(video);
+    if (video->texture) {
+        SDL_DestroyTexture(video->texture);
+    }
+    if (video->renderer) {
+        SDL_DestroyRenderer(video->renderer);
+    }
+    if (video->window) {
+        SDL_DestroyWindow(video->window);
+    }
+    if (video->video_initialized) {
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    }
+    free(video->rgb555_lut);
+    free(video->frame_buf);
+    free(video);
+}

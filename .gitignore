@@ -1,0 +1,25 @@
+# Build outputs & packaged artifacts
+build/
+*.o
+*.elf
+*.oelf
+*.gp4
+*.pkg
+*.log
+*.tmp
+
+# Proprietary/SDK binary modules & game media (must be supplied locally)
+*.prx
+*.sprx
+*.exe
+*.bin
+*.mcr
+*.mcd
+*.xa
+*.XA
+
+# Python & OS caches
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

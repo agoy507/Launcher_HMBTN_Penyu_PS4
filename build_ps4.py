@@ -1,0 +1,227 @@
+"""Build and package Harvest Moon: BTN Dynamic Launcher for PS4 (OpenOrbis)."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+
+ROOT = Path(__file__).resolve().parent
+SDK = Path(os.environ.get("OO_PS4_TOOLCHAIN", r"E:\PS4\OpenOrbis\OpenOrbis\PS4Toolchain")).resolve()
+LLVM_BIN = Path(os.environ.get("LLVM_BIN", r"C:\Program Files\LLVM\bin")).resolve()
+
+TITLE_ID = "HMBT00003"
+CONTENT_ID = f"UP0000-{TITLE_ID}_00-HMBTNLAUNCHER001"
+VERSION = "01.00"
+TITLE = "Harvest Moon: BTN Launcher"
+TARGET_TRIPLE = "x86_64-pc-freebsd12-elf"
+
+SOURCES = [
+    "src/tinfl.c",
+    "src/hmbtn_patcher.c",
+    "src/pe64_loader.c",
+    "src/msabi_bridge.c",
+    "src/host/penyu_disc.c",
+    "src/host/penyu_host.c",
+    "src/host/penyu_host_config.c",
+    "src/host/penyu_host_diag.c",
+    "src/host/penyu_host_disc.c",
+    "src/host/penyu_host_gp0.c",
+    "src/host/penyu_host_gpu.c",
+    "src/host/penyu_host_math.c",
+    "src/host/penyu_host_sound_tick.c",
+    "src/host/penyu_host_video.c",
+    "src/host/penyu_memory_card.c",
+    "src/host/penyu_pcm_mixer.c",
+    "src/host/penyu_sound_assets.c",
+    "src/host/penyu_spu.c",
+    "src/host/penyu_xa.c",
+    "src/platform/ps4/penyu_audio_ps4.c",
+    "src/platform/ps4/penyu_host_video_ps4.c",
+    "src/platform/ps4/penyu_launcher_video.c",
+    "src/platform/ps4/launcher_main.c",
+]
+
+TEMPLATE_FILES = [
+    "sce_sys/icon0.png",
+    "sce_sys/about/right.sprx",
+    "sce_module/libc.prx",
+    "sce_module/libSceFios2.prx",
+]
+
+OPTIONAL_TEMPLATE_FILES = [
+    "sce_sys/pic0.png",
+    "sce_sys/pic1.png",
+]
+
+
+def run_cmd(cmd: list[str | Path], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
+    printable = " ".join(str(c) for c in cmd)
+    print(f"> {printable}", flush=True)
+    subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, check=True)
+
+
+def main() -> int:
+    build_dir = ROOT / "build"
+    obj_dir = build_dir / "obj"
+    stage_dir = build_dir / "pkg_stage"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    clang = LLVM_BIN / "clang.exe"
+    lld = LLVM_BIN / "ld.lld.exe"
+    sdk_tools = SDK / "bin" / "windows"
+    sdk_inc = SDK / "include"
+    sdk_lib = SDK / "lib"
+
+    for required in (clang, lld, sdk_tools / "create-fself.exe", sdk_tools / "PkgTool.Core.exe", sdk_tools / "create-gp4.exe"):
+        if not required.is_file():
+            raise FileNotFoundError(f"Required toolchain binary missing: {required}")
+
+    objects: list[Path] = []
+    common_cflags = [
+        f"--target={TARGET_TRIPLE}",
+        "-std=gnu17",
+        "-O3",
+        "-march=btver2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fPIC",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-DHMBTN_PS4=1",
+        "-D_GNU_SOURCE",
+        "-isystem", sdk_inc,
+        "-I", ROOT / "include",
+        "-I", ROOT / "src" / "host",
+        "-I", ROOT / "src" / "platform" / "ps4",
+    ]
+
+    for rel in SOURCES:
+        src = ROOT / rel
+        obj = obj_dir / (rel.replace("/", "_").replace(".c", ".o"))
+        run_cmd([clang, *common_cflags, "-c", src, "-o", obj])
+        objects.append(obj)
+
+    elf_path = build_dir / "hmbtn_launcher.elf"
+    libraries = [
+        f"-l:{lib}" for lib in (
+            "libclang_rt.builtins-x86_64.a",
+            "libSDL2.a",
+            "libc.a",
+            "libkernel.so",
+            "libSceSystemService.so",
+            "libSceUserService.so",
+            "libSceVideoOut.so",
+            "libSceAudioOut.so",
+            "libScePad.so",
+            "libSceSysmodule.so",
+        )
+    ]
+    run_cmd([
+        lld,
+        "-m", "elf_x86_64",
+        "-pie",
+        "--script", SDK / "link.x",
+        "--eh-frame-hdr",
+        "--gc-sections",
+        "--no-undefined",
+        "--error-limit=0",
+        "-o", elf_path,
+        sdk_lib / "crt1.o",
+        *objects,
+        "-L", sdk_lib,
+        "--as-needed",
+        "--start-group",
+        *libraries,
+        "--end-group",
+    ])
+
+    env = {**os.environ, "OO_PS4_TOOLCHAIN": str(SDK)}
+    env.setdefault("DOTNET_ROLL_FORWARD", "Major")
+
+    included_assets = list(TEMPLATE_FILES)
+    for rel in OPTIONAL_TEMPLATE_FILES:
+        if (ROOT / "assets" / rel).is_file():
+            included_assets.append(rel)
+
+    for rel in included_assets:
+        dst = stage_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "assets" / rel, dst)
+
+    run_cmd([
+        sdk_tools / "create-fself.exe",
+        "-in", elf_path,
+        "--out", "launcher.oelf",
+        "--eboot", "eboot.bin",
+        "--paid", "0x3800000000000011",
+    ], cwd=stage_dir, env=env)
+
+    run_cmd([sdk_tools / "PkgTool.Core.exe", "sfo_new", "sce_sys/param.sfo"], cwd=stage_dir, env=env)
+    sfo_entries = [
+        ("APP_TYPE", "Integer", 4, 1),
+        ("APP_VER", "Utf8", 8, VERSION),
+        ("ATTRIBUTE", "Integer", 18, 0),
+        ("CATEGORY", "Utf8", 4, "gde"),
+        ("FORMAT", "Utf8", 4, "obs"),
+        ("CONTENT_ID", "Utf8", 48, CONTENT_ID),
+        ("DOWNLOAD_DATA_SIZE", "Integer", 4, 0),
+        ("SYSTEM_VER", "Integer", 4, 1020),
+        ("TITLE", "Utf8", 128, TITLE),
+        ("TITLE_ID", "Utf8", 12, TITLE_ID),
+        ("VERSION", "Utf8", 8, VERSION),
+    ]
+    for key, kind, maxsize, value in sfo_entries:
+        run_cmd([
+            sdk_tools / "PkgTool.Core.exe", "sfo_setentry", "sce_sys/param.sfo", key,
+            "--type", kind, "--maxsize", str(maxsize), "--value", str(value),
+        ], cwd=stage_dir, env=env)
+
+    pkg_files = ["eboot.bin", "sce_sys/param.sfo", *included_assets]
+    run_cmd([
+        sdk_tools / "create-gp4.exe",
+        "-out", "launcher.gp4",
+        f"--content-id={CONTENT_ID}",
+        "--files", " ".join(pkg_files),
+    ], cwd=stage_dir, env=env)
+
+    gp4_path = stage_dir / "launcher.gp4"
+    gp4 = ET.parse(gp4_path)
+    rootdir = gp4.getroot().find("rootdir")
+    assert rootdir is not None
+    for rel in pkg_files:
+        cur = rootdir
+        for part in rel.split("/")[:-1]:
+            child = cur.find(f"dir[@targ_name='{part}']")
+            if child is None:
+                child = ET.SubElement(cur, "dir", {"targ_name": part})
+            cur = child
+    ET.indent(gp4)
+    gp4.write(gp4_path, encoding="utf-8", xml_declaration=True)
+
+    run_cmd([sdk_tools / "PkgTool.Core.exe", "pkg_build", "launcher.gp4", "."], cwd=stage_dir, env=env)
+
+    pkg_src = stage_dir / f"{CONTENT_ID}.pkg"
+    with pkg_src.open("rb") as f:
+        if f.read(4) != b"\x7fCNT":
+            raise ValueError(f"Invalid PKG magic in {pkg_src}")
+    run_cmd([sdk_tools / "PkgTool.Core.exe", "pkg_validate", pkg_src.name], cwd=stage_dir, env=env)
+
+    pkg_out = build_dir / f"{CONTENT_ID}.pkg"
+    shutil.copyfile(pkg_src, pkg_out)
+    sha256 = hashlib.sha256(pkg_out.read_bytes()).hexdigest()
+    print(f"\nSUCCESS: {pkg_out} ({pkg_out.stat().st_size:,} bytes, SHA-256: {sha256})", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
