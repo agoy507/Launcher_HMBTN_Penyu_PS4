@@ -164,6 +164,176 @@ bool hmbtn_sha256_file_hex(const char *path, char out_hex[65])
     return true;
 }
 
+/* ---- Local (size + mtime) SHA-256 cache (ota_cache.txt) ---- */
+
+static bool is_valid_sha256_hex_str(const char *s, char out_lower[65])
+{
+    if (!s || strlen(s) != 64u)
+        return false;
+    for (size_t i = 0; i < 64u; ++i) {
+        const unsigned char c = (unsigned char)s[i];
+        if (!isxdigit(c))
+            return false;
+        if (out_lower)
+            out_lower[i] = (char)tolower(c);
+    }
+    if (out_lower)
+        out_lower[64] = '\0';
+    return true;
+}
+
+static void hash_cache_upsert(HmbtnOtaHashCache *cache,
+                              const char *local_name,
+                              uint64_t size,
+                              int64_t mtime,
+                              const char sha256_lower[65])
+{
+    if (!cache || !local_name || !local_name[0] || !sha256_lower)
+        return;
+    for (size_t i = 0; i < cache->count; ++i) {
+        if (strcmp(cache->entries[i].name, local_name) == 0) {
+            if (cache->entries[i].size != size ||
+                cache->entries[i].mtime != mtime ||
+                strcmp(cache->entries[i].sha256, sha256_lower) != 0) {
+                cache->entries[i].size = size;
+                cache->entries[i].mtime = mtime;
+                memcpy(cache->entries[i].sha256, sha256_lower, 65u);
+                cache->dirty = true;
+            }
+            return;
+        }
+    }
+    if (cache->count >= HMBTN_OTA_HASH_CACHE_MAX)
+        return;
+    HmbtnOtaHashCacheEntry *e = &cache->entries[cache->count++];
+    snprintf(e->name, sizeof e->name, "%s", local_name);
+    e->size = size;
+    e->mtime = mtime;
+    memcpy(e->sha256, sha256_lower, 65u);
+    cache->dirty = true;
+}
+
+void hmbtn_ota_hash_cache_load(const char *cache_path, HmbtnOtaHashCache *cache)
+{
+    if (!cache)
+        return;
+    memset(cache, 0, sizeof *cache);
+    if (!cache_path || !cache_path[0])
+        return;
+    FILE *f = fopen(cache_path, "r");
+    if (!f)
+        return;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        char name[64] = {0};
+        char raw_sha[80] = {0};
+        unsigned long long sz = 0;
+        long long mt = 0;
+        if (sscanf(line, "%63s %llu %lld %79s", name, &sz, &mt, raw_sha) != 4)
+            continue;
+        if (sz == 0)
+            continue;
+        char norm_sha[65];
+        if (!is_valid_sha256_hex_str(raw_sha, norm_sha))
+            continue;
+        hash_cache_upsert(cache, name, (uint64_t)sz, (int64_t)mt, norm_sha);
+    }
+    fclose(f);
+    cache->dirty = false;
+}
+
+bool hmbtn_ota_hash_cache_save(const char *cache_path, const HmbtnOtaHashCache *cache)
+{
+    if (!cache_path || !cache_path[0] || !cache)
+        return false;
+    char part_path[528];
+    snprintf(part_path, sizeof part_path, "%s.part", cache_path);
+    FILE *f = fopen(part_path, "w");
+    const char *target = part_path;
+    if (!f) {
+        f = fopen(cache_path, "w");
+        target = cache_path;
+    }
+    if (!f)
+        return false;
+    bool ok = true;
+    for (size_t i = 0; i < cache->count; ++i) {
+        const HmbtnOtaHashCacheEntry *e = &cache->entries[i];
+        if (fprintf(f, "%s %" PRIu64 " %" PRId64 " %s\n",
+                    e->name, e->size, e->mtime, e->sha256) < 0) {
+            ok = false;
+            break;
+        }
+    }
+    if (fclose(f) != 0)
+        ok = false;
+    if (!ok) {
+        if (target == part_path)
+            remove(part_path);
+        return false;
+    }
+    if (target == part_path) {
+        remove(cache_path);
+        if (rename(part_path, cache_path) != 0) {
+            remove(part_path);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hmbtn_ota_hash_cache_get_or_compute(HmbtnOtaHashCache *cache,
+                                         const char *local_name,
+                                         const char *file_path,
+                                         char out_hex[65],
+                                         bool *out_from_cache)
+{
+    if (out_from_cache)
+        *out_from_cache = false;
+    if (!local_name || !local_name[0] || !file_path || !file_path[0] || !out_hex)
+        return false;
+    struct stat st;
+    if (stat(file_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+        return false;
+    const uint64_t fsize = (uint64_t)st.st_size;
+    const int64_t fmtime = (int64_t)st.st_mtime;
+
+    if (cache) {
+        for (size_t i = 0; i < cache->count; ++i) {
+            if (strcmp(cache->entries[i].name, local_name) == 0 &&
+                cache->entries[i].size == fsize &&
+                cache->entries[i].mtime == fmtime) {
+                memcpy(out_hex, cache->entries[i].sha256, 65u);
+                if (out_from_cache)
+                    *out_from_cache = true;
+                return true;
+            }
+        }
+    }
+
+    if (!hmbtn_sha256_file_hex(file_path, out_hex))
+        return false;
+    if (cache)
+        hash_cache_upsert(cache, local_name, fsize, fmtime, out_hex);
+    return true;
+}
+
+void hmbtn_ota_hash_cache_record(HmbtnOtaHashCache *cache,
+                                 const char *local_name,
+                                 const char *file_path,
+                                 const char sha256_hex[65])
+{
+    if (!cache || !local_name || !file_path || !sha256_hex)
+        return;
+    char norm_sha[65];
+    if (!is_valid_sha256_hex_str(sha256_hex, norm_sha))
+        return;
+    struct stat st;
+    if (stat(file_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+        return;
+    hash_cache_upsert(cache, local_name, (uint64_t)st.st_size, (int64_t)st.st_mtime, norm_sha);
+}
+
 /* ---- Minimal safe JSON slice extractor for hmbtn-loader.json ---- */
 
 static const char *skip_ws(const char *p, const char *end)
@@ -612,7 +782,7 @@ HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
         return HMBTN_OTA_SKIPPED_OFFLINE;
 
     if (progress)
-        progress(cb_ctx, "CHECKING ONLINE UPDATES...", "PRESS [O] TO SKIP & PLAY OFFLINE", 5);
+        progress(cb_ctx, "CHECKING ONLINE UPDATES...", "PRESS [O] TO SKIP & PLAY OFFLINE", -1);
     if (is_cancelled && is_cancelled(cb_ctx))
         return HMBTN_OTA_CANCELLED;
 
@@ -682,6 +852,11 @@ HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
                     { &mf.patch_en, "patch_en.hmp", want_en && mf.patch_en.present },
                 };
 
+                char cache_path[512];
+                snprintf(cache_path, sizeof cache_path, "%s/ota_cache.txt", data_root);
+                HmbtnOtaHashCache hash_cache;
+                hmbtn_ota_hash_cache_load(cache_path, &hash_cache);
+
                 bool any_updated = false;
                 bool cancelled = false;
                 for (size_t i = 0; i < 3u; ++i) {
@@ -694,10 +869,13 @@ HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
                     char dest[512];
                     snprintf(dest, sizeof dest, "%s/%s", data_root, jobs[i].local_name);
                     char local_sha[65] = {0};
-                    if (hmbtn_sha256_file_hex(dest, local_sha) &&
+                    bool from_cache = false;
+                    if (hmbtn_ota_hash_cache_get_or_compute(&hash_cache, jobs[i].local_name, dest,
+                                                            local_sha, &from_cache) &&
                         strcmp(local_sha, jobs[i].entry->sha256) == 0) {
-                        if (log) fprintf(log, "HMBTN OTA: %s is UP TO DATE (b%u)\n",
-                                         jobs[i].local_name, jobs[i].entry->version);
+                        if (log) fprintf(log, "HMBTN OTA: %s is UP TO DATE (b%u%s)\n",
+                                         jobs[i].local_name, jobs[i].entry->version,
+                                         from_cache ? ", cached hash" : "");
                         continue;
                     }
 
@@ -710,11 +888,16 @@ HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
                     if (ps4_http_download_verified(tmpl_id, url, dest, jobs[i].entry->sha256,
                                                    label, progress, is_cancelled, cb_ctx,
                                                    &cancelled, log)) {
+                        hmbtn_ota_hash_cache_record(&hash_cache, jobs[i].local_name, dest,
+                                                    jobs[i].entry->sha256);
                         any_updated = true;
                     } else if (cancelled) {
                         break;
                     }
                 }
+
+                if (hash_cache.dirty)
+                    hmbtn_ota_hash_cache_save(cache_path, &hash_cache);
 
                 if (cancelled)
                     result = HMBTN_OTA_CANCELLED;

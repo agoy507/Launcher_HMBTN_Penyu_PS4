@@ -42,6 +42,34 @@ typedef bool (*HmbtnOtaCancelFn)(void *ctx);
 bool hmbtn_sha256_bytes_hex(const uint8_t *data, size_t size, char out_hex[65]);
 bool hmbtn_sha256_file_hex(const char *path, char out_hex[65]);
 
+/* Fast local (size + mtime) -> SHA-256 cache to skip re-hashing unchanged files on boot. */
+#define HMBTN_OTA_HASH_CACHE_MAX 8u
+
+typedef struct {
+    char name[64];
+    uint64_t size;
+    int64_t mtime;
+    char sha256[65];
+} HmbtnOtaHashCacheEntry;
+
+typedef struct {
+    HmbtnOtaHashCacheEntry entries[HMBTN_OTA_HASH_CACHE_MAX];
+    size_t count;
+    bool dirty;
+} HmbtnOtaHashCache;
+
+void hmbtn_ota_hash_cache_load(const char *cache_path, HmbtnOtaHashCache *cache);
+bool hmbtn_ota_hash_cache_save(const char *cache_path, const HmbtnOtaHashCache *cache);
+bool hmbtn_ota_hash_cache_get_or_compute(HmbtnOtaHashCache *cache,
+                                         const char *local_name,
+                                         const char *file_path,
+                                         char out_hex[65],
+                                         bool *out_from_cache);
+void hmbtn_ota_hash_cache_record(HmbtnOtaHashCache *cache,
+                                 const char *local_name,
+                                 const char *file_path,
+                                 const char sha256_hex[65]);
+
 /* Parse hmbtn-loader.json text into HmbtnOtaManifest (ignores remote kill-switch fields). */
 bool hmbtn_ota_parse_manifest(const char *json_text, size_t json_len, HmbtnOtaManifest *out);
 

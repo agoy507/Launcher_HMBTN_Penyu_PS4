@@ -157,7 +157,7 @@ static void on_ota_progress(void *context, const char *line1, const char *line2,
     (void)context;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.2",
+        "HMBTN DYNAMIC LAUNCHER v1.3",
         line1,
         line2,
         "SERVER: sipenyu.attractively.site",
@@ -175,7 +175,7 @@ static void on_patch_progress(void *context, const char *status_line, unsigned p
     const char *patch_label = context ? (const char *)context : DATA_ROOT;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.2",
+        "HMBTN DYNAMIC LAUNCHER v1.3",
         status_line,
         patch_label,
         "DISC: " DISC_DIRECTORY,
@@ -280,11 +280,11 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.2",
+            "HMBTN DYNAMIC LAUNCHER v1.3",
             "CHECKING GAME FILES...",
             "V2.0: hmgame.dll + patch_id.hmp",
             "V1.X: HarvestMoonBTN.exe",
-            5);
+            -1);
 
         const char *pe_path = NULL;
         const char *patch_path = NULL;
@@ -345,11 +345,11 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.2",
+            "HMBTN DYNAMIC LAUNCHER v1.3",
             "LOADING PE64 MODULE...",
             mode_label,
             layout.from_cache ? "ASSETS: CACHED" : "ASSETS: FRESHLY PATCHED",
-            95);
+            -1);
 
         if (!penyu_disc_open_assets(&launcher.disc, CACHE_DIRECTORY, layout.assets, layout.count)) {
             snprintf(err, sizeof err, "CANNOT MOUNT PATCHED ASSETS IN %s", CACHE_DIRECTORY);

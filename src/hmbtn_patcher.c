@@ -610,8 +610,6 @@ bool hmbtn_patcher_prepare(const char *exe_path,
                     chosen_id, pack_crc32, target_count);
             fflush(log);
         }
-        if (progress)
-            progress(progress_ctx, "PATCH CACHE READY", 100);
         return true;
     }
 
