@@ -5,6 +5,7 @@ build/
 *.oelf
 *.gp4
 *.pkg
+!releases/*.pkg
 *.log
 *.tmp
 
