@@ -157,7 +157,7 @@ static void on_ota_progress(void *context, const char *line1, const char *line2,
     (void)context;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.3",
+        "HMBTN DYNAMIC LAUNCHER v1.4",
         line1,
         line2,
         "SERVER: sipenyu.attractively.site",
@@ -175,7 +175,7 @@ static void on_patch_progress(void *context, const char *status_line, unsigned p
     const char *patch_label = context ? (const char *)context : DATA_ROOT;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.3",
+        "HMBTN DYNAMIC LAUNCHER v1.4",
         status_line,
         patch_label,
         "DISC: " DISC_DIRECTORY,
@@ -280,7 +280,7 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.3",
+            "HMBTN DYNAMIC LAUNCHER v1.4",
             "CHECKING GAME FILES...",
             "V2.0: hmgame.dll + patch_id.hmp",
             "V1.X: HarvestMoonBTN.exe",
@@ -345,7 +345,7 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.3",
+            "HMBTN DYNAMIC LAUNCHER v1.4",
             "LOADING PE64 MODULE...",
             mode_label,
             layout.from_cache ? "ASSETS: CACHED" : "ASSETS: FRESHLY PATCHED",

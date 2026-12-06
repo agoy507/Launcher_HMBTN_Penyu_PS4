@@ -42,13 +42,13 @@ typedef bool (*HmbtnOtaCancelFn)(void *ctx);
 bool hmbtn_sha256_bytes_hex(const uint8_t *data, size_t size, char out_hex[65]);
 bool hmbtn_sha256_file_hex(const char *path, char out_hex[65]);
 
-/* Fast local (size + mtime) -> SHA-256 cache to skip re-hashing unchanged files on boot. */
+/* Fast local (exact_size + 12KB head/mid/tail fingerprint) -> SHA-256 cache. */
 #define HMBTN_OTA_HASH_CACHE_MAX 8u
 
 typedef struct {
     char name[64];
     uint64_t size;
-    int64_t mtime;
+    uint64_t quick_sig;
     char sha256[65];
 } HmbtnOtaHashCacheEntry;
 

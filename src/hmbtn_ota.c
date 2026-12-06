@@ -164,7 +164,73 @@ bool hmbtn_sha256_file_hex(const char *path, char out_hex[65])
     return true;
 }
 
-/* ---- Local (size + mtime) SHA-256 cache (ota_cache.txt) ---- */
+/* ---- Local (exact_size + 12KB fingerprint) SHA-256 cache (ota_cache.txt) ---- */
+
+static uint64_t fnv1a64_update(uint64_t h, const uint8_t *data, size_t len)
+{
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+/*
+ * OpenOrbis musl <bits/stat.h> has a known ABI offset mismatch on PS4 for
+ * st_size / st_mtime (st_size reads st_blocks). Use fseeko/ftello + a fast
+ * 12 KB head/mid/tail content sample instead so fingerprinting is 100%
+ * ABI-independent across PS4, Linux, and Windows.
+ */
+static bool ota_file_fingerprint(const char *path, uint64_t *out_size, uint64_t *out_sig)
+{
+    if (!path || !path[0] || !out_size || !out_sig)
+        return false;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return false;
+    if (fseeko(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return false;
+    }
+    const off_t len = ftello(f);
+    if (len <= 0) {
+        fclose(f);
+        return false;
+    }
+    const uint64_t fsize = (uint64_t)len;
+    uint8_t buf[4096];
+    uint64_t sig = 14695981039346656037ull;
+    uint8_t len_bytes[8];
+    for (unsigned i = 0; i < 8u; ++i)
+        len_bytes[i] = (uint8_t)(fsize >> (i * 8u));
+    sig = fnv1a64_update(sig, len_bytes, 8u);
+
+    const uint64_t offsets[3] = {
+        0u,
+        fsize / 2u,
+        fsize > sizeof buf ? (fsize - sizeof buf) : 0u,
+    };
+    const size_t sample_count = (fsize <= sizeof buf) ? 1u : 3u;
+    for (size_t i = 0; i < sample_count; ++i) {
+        if (fseeko(f, (off_t)offsets[i], SEEK_SET) != 0) {
+            fclose(f);
+            return false;
+        }
+        const size_t want = (fsize - offsets[i] < sizeof buf)
+                                ? (size_t)(fsize - offsets[i])
+                                : sizeof buf;
+        const size_t got = fread(buf, 1, want, f);
+        if (got != want) {
+            fclose(f);
+            return false;
+        }
+        sig = fnv1a64_update(sig, buf, got);
+    }
+    fclose(f);
+    *out_size = fsize;
+    *out_sig = sig;
+    return true;
+}
 
 static bool is_valid_sha256_hex_str(const char *s, char out_lower[65])
 {
@@ -185,7 +251,7 @@ static bool is_valid_sha256_hex_str(const char *s, char out_lower[65])
 static void hash_cache_upsert(HmbtnOtaHashCache *cache,
                               const char *local_name,
                               uint64_t size,
-                              int64_t mtime,
+                              uint64_t quick_sig,
                               const char sha256_lower[65])
 {
     if (!cache || !local_name || !local_name[0] || !sha256_lower)
@@ -193,10 +259,10 @@ static void hash_cache_upsert(HmbtnOtaHashCache *cache,
     for (size_t i = 0; i < cache->count; ++i) {
         if (strcmp(cache->entries[i].name, local_name) == 0) {
             if (cache->entries[i].size != size ||
-                cache->entries[i].mtime != mtime ||
+                cache->entries[i].quick_sig != quick_sig ||
                 strcmp(cache->entries[i].sha256, sha256_lower) != 0) {
                 cache->entries[i].size = size;
-                cache->entries[i].mtime = mtime;
+                cache->entries[i].quick_sig = quick_sig;
                 memcpy(cache->entries[i].sha256, sha256_lower, 65u);
                 cache->dirty = true;
             }
@@ -208,7 +274,7 @@ static void hash_cache_upsert(HmbtnOtaHashCache *cache,
     HmbtnOtaHashCacheEntry *e = &cache->entries[cache->count++];
     snprintf(e->name, sizeof e->name, "%s", local_name);
     e->size = size;
-    e->mtime = mtime;
+    e->quick_sig = quick_sig;
     memcpy(e->sha256, sha256_lower, 65u);
     cache->dirty = true;
 }
@@ -228,15 +294,15 @@ void hmbtn_ota_hash_cache_load(const char *cache_path, HmbtnOtaHashCache *cache)
         char name[64] = {0};
         char raw_sha[80] = {0};
         unsigned long long sz = 0;
-        long long mt = 0;
-        if (sscanf(line, "%63s %llu %lld %79s", name, &sz, &mt, raw_sha) != 4)
+        unsigned long long sig = 0;
+        if (sscanf(line, "%63s %llu %llx %79s", name, &sz, &sig, raw_sha) != 4)
             continue;
-        if (sz == 0)
+        if (sz == 0 || sig == 0)
             continue;
         char norm_sha[65];
         if (!is_valid_sha256_hex_str(raw_sha, norm_sha))
             continue;
-        hash_cache_upsert(cache, name, (uint64_t)sz, (int64_t)mt, norm_sha);
+        hash_cache_upsert(cache, name, (uint64_t)sz, (uint64_t)sig, norm_sha);
     }
     fclose(f);
     cache->dirty = false;
@@ -259,8 +325,8 @@ bool hmbtn_ota_hash_cache_save(const char *cache_path, const HmbtnOtaHashCache *
     bool ok = true;
     for (size_t i = 0; i < cache->count; ++i) {
         const HmbtnOtaHashCacheEntry *e = &cache->entries[i];
-        if (fprintf(f, "%s %" PRIu64 " %" PRId64 " %s\n",
-                    e->name, e->size, e->mtime, e->sha256) < 0) {
+        if (fprintf(f, "%s %" PRIu64 " %016" PRIx64 " %s\n",
+                    e->name, e->size, e->quick_sig, e->sha256) < 0) {
             ok = false;
             break;
         }
@@ -292,17 +358,15 @@ bool hmbtn_ota_hash_cache_get_or_compute(HmbtnOtaHashCache *cache,
         *out_from_cache = false;
     if (!local_name || !local_name[0] || !file_path || !file_path[0] || !out_hex)
         return false;
-    struct stat st;
-    if (stat(file_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+    uint64_t fsize = 0, fsig = 0;
+    if (!ota_file_fingerprint(file_path, &fsize, &fsig))
         return false;
-    const uint64_t fsize = (uint64_t)st.st_size;
-    const int64_t fmtime = (int64_t)st.st_mtime;
 
     if (cache) {
         for (size_t i = 0; i < cache->count; ++i) {
             if (strcmp(cache->entries[i].name, local_name) == 0 &&
                 cache->entries[i].size == fsize &&
-                cache->entries[i].mtime == fmtime) {
+                cache->entries[i].quick_sig == fsig) {
                 memcpy(out_hex, cache->entries[i].sha256, 65u);
                 if (out_from_cache)
                     *out_from_cache = true;
@@ -314,7 +378,7 @@ bool hmbtn_ota_hash_cache_get_or_compute(HmbtnOtaHashCache *cache,
     if (!hmbtn_sha256_file_hex(file_path, out_hex))
         return false;
     if (cache)
-        hash_cache_upsert(cache, local_name, fsize, fmtime, out_hex);
+        hash_cache_upsert(cache, local_name, fsize, fsig, out_hex);
     return true;
 }
 
@@ -328,10 +392,10 @@ void hmbtn_ota_hash_cache_record(HmbtnOtaHashCache *cache,
     char norm_sha[65];
     if (!is_valid_sha256_hex_str(sha256_hex, norm_sha))
         return;
-    struct stat st;
-    if (stat(file_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+    uint64_t fsize = 0, fsig = 0;
+    if (!ota_file_fingerprint(file_path, &fsize, &fsig))
         return;
-    hash_cache_upsert(cache, local_name, (uint64_t)st.st_size, (int64_t)st.st_mtime, norm_sha);
+    hash_cache_upsert(cache, local_name, fsize, fsig, norm_sha);
 }
 
 /* ---- Minimal safe JSON slice extractor for hmbtn-loader.json ---- */

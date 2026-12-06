@@ -283,6 +283,27 @@ static bool validate_open_source(const OpenSource *src, const PatchSource *spec,
     return crc == spec->crc32;
 }
 
+/*
+ * OpenOrbis musl <bits/stat.h> misaligns st_size on PS4 (reading st_blocks).
+ * Use fseeko/ftello so exact byte size is verified reliably on every platform.
+ */
+static bool get_exact_file_size(const char *path, uint64_t *out_size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return false;
+    if (fseeko(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return false;
+    }
+    const off_t len = ftello(f);
+    fclose(f);
+    if (len < 0)
+        return false;
+    *out_size = (uint64_t)len;
+    return true;
+}
+
 static bool check_cache_valid(const char *cache_dir, uint64_t exe_size,
                               uint64_t pack_offset, uint32_t pack_crc32,
                               uint32_t variant_id, const PatchTarget *targets,
@@ -310,13 +331,13 @@ static bool check_cache_valid(const char *cache_dir, uint64_t exe_size,
     for (size_t i = 0; i < target_count; ++i) {
         char target_path[512];
         snprintf(target_path, sizeof target_path, "%s/%.32s", cache_dir, targets[i].name);
-        struct stat st;
-        if (stat(target_path, &st) != 0 || !S_ISREG(st.st_mode))
+        uint64_t actual_size = 0;
+        if (!get_exact_file_size(target_path, &actual_size))
             return false;
         const uint64_t expected_size = targets[i].sector_size == 2352u
                                            ? (uint64_t)targets[i].sector_count * 2352u
                                            : (uint64_t)targets[i].target_size;
-        if ((uint64_t)st.st_size != expected_size)
+        if (actual_size != expected_size)
             return false;
     }
     return true;
@@ -739,13 +760,15 @@ bool hmbtn_patcher_prepare(const char *exe_path,
         snprintf(path, sizeof path, "%s/%s", disc_dir, sources[i].name);
         FILE *f = fopen(path, "rb");
         if (f) {
-            struct stat st;
-            if (fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode)) {
+            off_t flen = -1;
+            if (fseeko(f, 0, SEEK_END) == 0)
+                flen = ftello(f);
+            if (flen > 0 && fseeko(f, 0, SEEK_SET) == 0) {
                 open_sources[i] = (OpenSource){
                     .is_disc_bin = false,
                     .file = f,
                     .sector_size = sources[i].sector_size,
-                    .logical_size = (uint64_t)st.st_size,
+                    .logical_size = (uint64_t)flen,
                     .sector_count = sources[i].sector_count,
                 };
             } else {
