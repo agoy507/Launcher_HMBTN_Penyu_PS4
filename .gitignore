@@ -1,5 +1,6 @@
 # Build outputs & packaged artifacts
 build/
+HMBTN_Launcher/
 *.o
 *.elf
 *.oelf
@@ -13,6 +14,8 @@ build/
 *.prx
 *.sprx
 *.exe
+*.dll
+*.hmp
 *.bin
 *.mcr
 *.mcd
@@ -22,5 +25,6 @@ build/
 # Python & OS caches
 __pycache__/
 *.pyc
+tools/updater_config.json
 .DS_Store
 Thumbs.db

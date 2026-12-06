@@ -30,6 +30,7 @@ typedef struct {
     size_t alloc_size;
     size_t image_size;
     size_t exec_end;           /* End of executable region (page-aligned) */
+    size_t min_write_start;    /* Lowest RVA of a writable non-exec section */
     uint64_t preferred_base;
     Pe64MemBackend backend;
     int jit_exec_handle;

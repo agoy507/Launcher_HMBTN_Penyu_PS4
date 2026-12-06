@@ -360,6 +360,311 @@ static bool parse_coff_symbols(const uint8_t *file_buf, size_t file_size,
     return true;
 }
 
+typedef struct {
+    uint32_t begin;
+    uint32_t end;
+} PdataFunc;
+
+static int find_pdata_index(const PdataFunc *funcs, size_t count, uint32_t rva)
+{
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2u;
+        if (funcs[mid].end <= rva)
+            lo = mid + 1u;
+        else if (funcs[mid].begin > rva)
+            hi = mid;
+        else
+            return (int)mid;
+    }
+    return -1;
+}
+
+static bool is_pdata_start(const PdataFunc *funcs, size_t count, uint32_t rva)
+{
+    const int idx = find_pdata_index(funcs, count, rva);
+    return idx >= 0 && funcs[idx].begin == rva;
+}
+
+static const uint8_t *find_bytes(const uint8_t *hay, size_t hay_len,
+                                 const uint8_t *needle, size_t needle_len)
+{
+    if (!hay || !needle || needle_len == 0 || needle_len > hay_len)
+        return NULL;
+    for (size_t i = 0; i + needle_len <= hay_len; ++i) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0)
+            return hay + i;
+    }
+    return NULL;
+}
+
+/*
+ * Deterministic .pdata + AOB + Xref symbol resolver for stripped v2.0+ hmgame.dll.
+ * Populates img->symbols so pe64_find_symbol() and hmbtn_pe64_install_hooks() work
+ * identically for both unstripped v1.x HarvestMoonBTN.exe and stripped v2.0+ hmgame.dll.
+ */
+static bool resolve_stripped_hmbtn_symbols(Pe64Image *img,
+                                           uint32_t pdata_rva, uint32_t pdata_size,
+                                           uint32_t text_rva, uint32_t text_size,
+                                           uint32_t rdata_rva, uint32_t rdata_size,
+                                           FILE *log)
+{
+    if (!pdata_rva || pdata_size < 12u || (uint64_t)pdata_rva + pdata_size > img->image_size ||
+        !text_rva || text_size < 64u || (uint64_t)text_rva + text_size > img->image_size)
+        return false;
+
+    const size_t max_funcs = pdata_size / 12u;
+    PdataFunc *funcs = malloc(max_funcs * sizeof *funcs);
+    if (!funcs)
+        return false;
+
+    size_t fcount = 0;
+    for (size_t i = 0; i < max_funcs; ++i) {
+        const uint8_t *rec = img->base + pdata_rva + i * 12u;
+        const uint32_t b = rd_u32(rec);
+        const uint32_t e = rd_u32(rec + 4);
+        if (b == 0 && e == 0)
+            break;
+        if (e > b && e <= img->image_size)
+            funcs[fcount++] = (PdataFunc){ .begin = b, .end = e };
+    }
+    if (fcount < 32u) {
+        free(funcs);
+        return false;
+    }
+
+    const uint8_t *text = img->base + text_rva;
+
+    typedef struct {
+        const char *name;
+        uint32_t rva;
+    } ResolvedEntry;
+    ResolvedEntry entries[64];
+    size_t ecount = 0;
+
+    #define ADD_SYM(sym_name, sym_rva) \
+        do { \
+            if (ecount < 64u && (sym_rva) != 0u) { \
+                entries[ecount++] = (ResolvedEntry){ (sym_name), (sym_rva) }; \
+            } \
+        } while (0)
+
+    /* 1. Find wasm2c_gameid_instantiate & wasm2c_gameen_instantiate */
+    static const uint8_t inst_pat[12] = {
+        0x41, 0xb8, 0x00, 0x01, 0x00, 0x00, /* mov $0x100, %r8d */
+        0xba, 0x00, 0x01, 0x00, 0x00,       /* mov $0x100, %edx */
+        0xe8                                /* call wasm_rt_allocate_memory */
+    };
+    int inst_indices[2] = { -1, -1 };
+    size_t inst_found = 0;
+    size_t scan = 0;
+    while (inst_found < 2u && scan + sizeof inst_pat <= text_size) {
+        const uint8_t *hit = find_bytes(text + scan, text_size - scan, inst_pat, sizeof inst_pat);
+        if (!hit)
+            break;
+        const size_t off = (size_t)(hit - text);
+        const int idx = find_pdata_index(funcs, fcount, text_rva + (uint32_t)off);
+        if (idx >= 2 && (size_t)(idx + 1) < fcount) {
+            if (inst_found == 0 || inst_indices[0] != idx)
+                inst_indices[inst_found++] = idx;
+        }
+        scan = off + 1u;
+    }
+
+    static const char *const mod_names[2] = { "gameid", "gameen" };
+    static const char *const sym_inst[2] = { "wasm2c_gameid_instantiate", "wasm2c_gameen_instantiate" };
+    static const char *const sym_free[2] = { "wasm2c_gameid_free", "wasm2c_gameen_free" };
+    static const char *const sym_ovl[2]  = { "w2c_gameid_native_overlay_init", "w2c_gameen_native_overlay_init" };
+    static const char *const sym_main[2] = { "w2c_gameid_main", "w2c_gameen_main" };
+    (void)mod_names;
+
+    for (size_t m = 0; m < inst_found; ++m) {
+        const int idx = inst_indices[m];
+        ADD_SYM(sym_main[m], funcs[idx - 2].begin);
+        ADD_SYM(sym_ovl[m],  funcs[idx - 1].begin);
+        ADD_SYM(sym_inst[m], funcs[idx].begin);
+        ADD_SYM(sym_free[m], funcs[idx + 1].begin);
+    }
+
+    /* 2. Resolve wasm_rt_* & __emutls_get_address from gameid instantiate/free/main */
+    if (inst_found >= 1u) {
+        const PdataFunc f_inst = funcs[inst_indices[0]];
+        const PdataFunc f_free = funcs[inst_indices[0] + 1];
+        const PdataFunc f_main = funcs[inst_indices[0] - 2];
+
+        uint32_t r_is_init = 0, r_alloc_tbl = 0, r_alloc_mem = 0, r_trap = 0;
+        for (uint32_t pc = f_inst.begin; pc + 5u <= f_inst.end; ++pc) {
+            if (img->base[pc] == 0xe8u) {
+                int32_t rel = 0;
+                memcpy(&rel, img->base + pc + 1u, 4);
+                const uint32_t tgt = (uint32_t)((int64_t)(pc + 5u) + rel);
+                if (!is_pdata_start(funcs, fcount, tgt))
+                    continue;
+                if (!r_is_init)
+                    r_is_init = tgt;
+                else if (!r_alloc_tbl && tgt != r_is_init)
+                    r_alloc_tbl = tgt;
+                else if (!r_alloc_mem && tgt != r_is_init && tgt != r_alloc_tbl)
+                    r_alloc_mem = tgt;
+                else if (pc + 120u >= f_inst.end && tgt != r_is_init &&
+                         tgt != r_alloc_tbl && tgt != r_alloc_mem)
+                    r_trap = tgt;
+            }
+        }
+        ADD_SYM("wasm_rt_is_initialized", r_is_init);
+        ADD_SYM("wasm_rt_allocate_funcref_table", r_alloc_tbl);
+        ADD_SYM("wasm_rt_allocate_memory", r_alloc_mem);
+        ADD_SYM("wasm_rt_trap", r_trap);
+
+        uint32_t r_free_tbl = 0, r_free_mem = 0;
+        for (uint32_t pc = f_free.begin; pc + 5u <= f_free.end; ++pc) {
+            const uint8_t op = img->base[pc];
+            if (op == 0xe8u || op == 0xe9u) {
+                int32_t rel = 0;
+                memcpy(&rel, img->base + pc + 1u, 4);
+                const uint32_t tgt = (uint32_t)((int64_t)(pc + 5u) + rel);
+                if (!is_pdata_start(funcs, fcount, tgt))
+                    continue;
+                if (op == 0xe8u && !r_free_tbl)
+                    r_free_tbl = tgt;
+                else if (op == 0xe9u && !r_free_mem)
+                    r_free_mem = tgt;
+            }
+        }
+        ADD_SYM("wasm_rt_free_funcref_table", r_free_tbl);
+        ADD_SYM("wasm_rt_free_memory", r_free_mem);
+
+        const uint32_t main_scan_end = f_main.begin + 64u < f_main.end ? f_main.begin + 64u : f_main.end;
+        for (uint32_t pc = f_main.begin; pc + 5u <= main_scan_end; ++pc) {
+            if (img->base[pc] == 0xe8u) {
+                int32_t rel = 0;
+                memcpy(&rel, img->base + pc + 1u, 4);
+                const uint32_t tgt = (uint32_t)((int64_t)(pc + 5u) + rel);
+                if (is_pdata_start(funcs, fcount, tgt)) {
+                    ADD_SYM("__emutls_get_address", tgt);
+                    break;
+                }
+            }
+        }
+    }
+
+    /* 3. Cluster 1: anchor w2c_host_cd_read (mov 0x28(%rsp),%eax; shr $5,%eax; and $1,%eax) */
+    static const uint8_t cd_read_pat[10] = {
+        0x8b, 0x44, 0x24, 0x28, 0xc1, 0xe8, 0x05, 0x83, 0xe0, 0x01
+    };
+    const uint8_t *cd_hit = find_bytes(text, text_size, cd_read_pat, sizeof cd_read_pat);
+    if (cd_hit) {
+        const int cd_idx = find_pdata_index(funcs, fcount, text_rva + (uint32_t)(cd_hit - text));
+        if (cd_idx >= 10 && (size_t)(cd_idx + 3) < fcount) {
+            static const char *const cluster1[14] = {
+                "w2c_host_gpu_draw_ot",
+                "w2c_host_gpu_command",
+                "w2c_host_gpu_drawenv",
+                "w2c_host_gpu_dispenv",
+                "w2c_host_gpu_display",
+                "w2c_host_gpu_load_image",
+                "w2c_host_gpu_store_image",
+                "w2c_host_gpu_move_image",
+                "w2c_host_gpu_clear_image",
+                "w2c_host_cd_search",
+                "w2c_host_cd_read",
+                "w2c_host_cd_xa_play",
+                "w2c_host_cd_xa_stop",
+                "w2c_host_cd_xa_pos",
+            };
+            for (int d = -10; d <= 3; ++d)
+                ADD_SYM(cluster1[d + 10], funcs[cd_idx + d].begin);
+        }
+    }
+
+    /* 4. Cluster 3: anchor w2c_host_pad_read (mov $0x4100, %eax) */
+    static const uint8_t pad_pat[5] = { 0xb8, 0x00, 0x41, 0x00, 0x00 };
+    const uint8_t *pad_hit = find_bytes(text, text_size, pad_pat, sizeof pad_pat);
+    if (pad_hit) {
+        const int pad_idx = find_pdata_index(funcs, fcount, text_rva + (uint32_t)(pad_hit - text));
+        if (pad_idx >= 2 && (size_t)(pad_idx + 13) < fcount) {
+            static const char *const cluster3[14] = {
+                "w2c_host_vsync_pending",
+                "w2c_host_vsync_wait",
+                "w2c_host_pad_read",
+                "w2c_host_mc_exists",
+                "w2c_host_mc_dir",
+                "w2c_host_mc_read",
+                "w2c_host_mc_write",
+                "w2c_host_mc_create",
+                "w2c_host_mc_format",
+                "w2c_host_snd_call",
+                "w2c_host_math1",
+                "w2c_host_math2",
+                "w2c_host_print",
+                "w2c_host_abort",
+            };
+            for (int d = -2; d <= 11; ++d)
+                ADD_SYM(cluster3[d + 2], funcs[pad_idx + d].begin);
+            ADD_SYM("w2c_note_mismatch", funcs[pad_idx + 13].begin);
+        }
+    }
+
+    /* 5. w2c_host_config via RIP-relative LEA xref to "[test] addr %u\n" in .rdata */
+    if (rdata_rva && rdata_size > 16u && (uint64_t)rdata_rva + rdata_size <= img->image_size) {
+        static const char needle[] = "[test] addr %u\n";
+        const uint8_t *str_hit = find_bytes(img->base + rdata_rva, rdata_size,
+                                            (const uint8_t *)needle, sizeof needle - 1u);
+        if (str_hit) {
+            const uint32_t str_rva = rdata_rva + (uint32_t)(str_hit - (img->base + rdata_rva));
+            for (size_t i = 0; i + 7u <= text_size; ++i) {
+                if ((text[i] == 0x48u || text[i] == 0x4cu) &&
+                    text[i + 1u] == 0x8du && (text[i + 2u] & 0xc7u) == 0x05u) {
+                    int32_t disp = 0;
+                    memcpy(&disp, text + i + 3u, 4);
+                    const uint32_t tgt = (uint32_t)((int64_t)(text_rva + i + 7u) + disp);
+                    if (tgt == str_rva) {
+                        const int cfg_idx = find_pdata_index(funcs, fcount, text_rva + (uint32_t)i);
+                        if (cfg_idx >= 0) {
+                            ADD_SYM("w2c_host_config", funcs[cfg_idx].begin);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #undef ADD_SYM
+    free(funcs);
+
+    if (ecount == 0)
+        return false;
+
+    size_t name_bytes = 0;
+    for (size_t i = 0; i < ecount; ++i)
+        name_bytes += strlen(entries[i].name) + 1u;
+
+    img->symbols = malloc(ecount * sizeof *img->symbols);
+    img->symbol_names_buf = malloc(name_bytes);
+    if (!img->symbols || !img->symbol_names_buf) {
+        free(img->symbols);
+        free(img->symbol_names_buf);
+        img->symbols = NULL;
+        img->symbol_names_buf = NULL;
+        return false;
+    }
+
+    char *cursor = img->symbol_names_buf;
+    for (size_t i = 0; i < ecount; ++i) {
+        const size_t len = strlen(entries[i].name);
+        memcpy(cursor, entries[i].name, len + 1u);
+        img->symbols[i] = (Pe64Symbol){ .name = cursor, .rva = entries[i].rva, .section = 1u };
+        cursor += len + 1u;
+    }
+    img->symbol_count = ecount;
+    qsort(img->symbols, img->symbol_count, sizeof *img->symbols, compare_symbols);
+    if (log)
+        fprintf(log, "HMBTN pe64: resolved %zu symbols from stripped PE64 via .pdata/AOB/xref\n",
+                img->symbol_count);
+    return true;
+}
+
 static bool apply_relocations(Pe64Image *img, uint32_t reloc_rva, uint32_t reloc_size,
                               FILE *log, char *err_buf, size_t err_cap)
 {
@@ -568,6 +873,8 @@ bool pe64_load_file(const char *exe_path,
 
     const uint32_t imp_rva = num_rvas > 1 ? rd_u32(opt + 112 + 1 * 8) : 0;
     const uint32_t imp_size = num_rvas > 1 ? rd_u32(opt + 112 + 1 * 8 + 4) : 0;
+    const uint32_t pdata_rva = num_rvas > 3 ? rd_u32(opt + 112 + 3 * 8) : 0;
+    const uint32_t pdata_size = num_rvas > 3 ? rd_u32(opt + 112 + 3 * 8 + 4) : 0;
     const uint32_t reloc_rva = num_rvas > 5 ? rd_u32(opt + 112 + 5 * 8) : 0;
     const uint32_t reloc_size = num_rvas > 5 ? rd_u32(opt + 112 + 5 * 8 + 4) : 0;
 
@@ -580,6 +887,7 @@ bool pe64_load_file(const char *exe_path,
 
     /* Inspect section layout to determine executable boundary */
     uint32_t sec_vaddrs[PE64_MAX_SECTIONS];
+    uint32_t text_rva = 0, text_size = 0, rdata_rva = 0, rdata_size = 0;
     size_t max_exec_end = size_of_headers;
     size_t min_write_start = size_of_image;
     for (uint16_t i = 0; i < num_sections; ++i) {
@@ -594,6 +902,13 @@ bool pe64_load_file(const char *exe_path,
             free(file_buf);
             set_error(err_buf, err_cap, log, "section %u exceeds SizeOfImage", i);
             return false;
+        }
+        if (memcmp(sh, ".text\0\0\0", 8) == 0) {
+            text_rva = vaddr;
+            text_size = vsize > 0 ? vsize : rsize;
+        } else if (memcmp(sh, ".rdata\0\0", 8) == 0) {
+            rdata_rva = vaddr;
+            rdata_size = vsize > 0 ? vsize : rsize;
         }
         if (chars & PE64_SCN_MEM_EXECUTE) {
             if ((size_t)vaddr + span > max_exec_end)
@@ -610,6 +925,7 @@ bool pe64_load_file(const char *exe_path,
     const bool can_split_wx = exec_end <= min_write_start;
 
     out_img->image_size = size_of_image;
+    out_img->min_write_start = min_write_start;
     out_img->preferred_base = preferred_base;
 
     if (!allocate_image_memory(out_img, alloc_size, exec_end, can_split_wx, log, err_buf, err_cap)) {
@@ -651,6 +967,17 @@ bool pe64_load_file(const char *exe_path,
         pe64_unload(out_img);
         set_error(err_buf, err_cap, log, "failed parsing PE64 COFF symbols");
         return false;
+    }
+
+    /* Fallback for stripped v2.0+ hmgame.dll: resolve symbols via .pdata/AOB/xref */
+    if (out_img->symbol_count == 0) {
+        if (!resolve_stripped_hmbtn_symbols(out_img, pdata_rva, pdata_size,
+                                            text_rva, text_size, rdata_rva, rdata_size, log)) {
+            pe64_unload(out_img);
+            set_error(err_buf, err_cap, log,
+                      "stripped PE64 could not be resolved (missing .pdata or HMBTN signatures)");
+            return false;
+        }
     }
 
     if (!apply_relocations(out_img, reloc_rva, reloc_size, log, err_buf, err_cap)) {
@@ -711,16 +1038,19 @@ bool pe64_finalize_protections(Pe64Image *img, FILE *log, char *err_buf, size_t 
     if (!img || !img->base)
         return false;
     if (img->backend == PE64_MEM_MMAP_MPROTECT) {
+        const int prot = (img->exec_end > img->min_write_start)
+                             ? (PROT_READ | PROT_WRITE | PROT_EXEC)
+                             : (PROT_READ | PROT_EXEC);
 #ifdef HMBTN_PS4
-        const int rc = sceKernelMprotect(img->base, img->exec_end, PROT_READ | PROT_EXEC);
+        const int rc = sceKernelMprotect(img->base, img->exec_end, prot);
         if (rc != 0) {
             set_error(err_buf, err_cap, log,
-                      "sceKernelMprotect(PROT_READ|PROT_EXEC) failed (rc=0x%08x)", (unsigned)rc);
+                      "sceKernelMprotect(prot=0x%x) failed (rc=0x%08x)", prot, (unsigned)rc);
             return false;
         }
 #else
-        if (mprotect(img->base, img->exec_end, PROT_READ | PROT_EXEC) != 0) {
-            set_error(err_buf, err_cap, log, "mprotect(RX) failed (errno=%d)", errno);
+        if (mprotect(img->base, img->exec_end, prot) != 0) {
+            set_error(err_buf, err_cap, log, "mprotect(prot=0x%x) failed (errno=%d)", prot, errno);
             return false;
         }
 #endif

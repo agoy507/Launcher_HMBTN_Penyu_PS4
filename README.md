@@ -1,32 +1,46 @@
-# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003`)
+# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.01)
 
-Launcher PS4 standalone yang memuat `HarvestMoonBTN.exe` (build Windows x86-64 dari Penyu) dan disc PS1 original langsung dari `/data/HMBTN_Launcher/` secara dinamis saat runtime, sehingga update `.exe` di masa depan cukup dengan mengganti file `HarvestMoonBTN.exe` tanpa rebuild PKG.
+Launcher PS4 standalone yang memuat biner Windows x86-64 Penyu (baik **v2.0+ `hmgame.dll` + `patch_id.hmp`/`patch_en.hmp`** maupun **v1.x `HarvestMoonBTN.exe`**) dan disc PS1 USA original langsung dari `/data/HMBTN_Launcher/` secara dinamis saat runtime, sehingga update game di masa depan tidak perlu rebuild PKG.
 
 ## Struktur Folder di PS4 (`/data/HMBTN_Launcher/`)
 
+### Mode v2.0+ (Otomatis diprioritaskan jika `hmgame.dll` ada)
 ```text
 /data/HMBTN_Launcher/
-├── HarvestMoonBTN.exe     <-- Ganti file ini kapan saja ada update dari Penyu
-├── disc/                  <-- Simpan disc PS1 USA original di sini (TIDAK perlu diubah)
-│   └── disc.bin           (atau file hasil ekstrak: A_FILE.BIN, A_FILE.HDT, STR/01.XA..04.XA)
-├── cache/                 <-- Otomatis dibuat & di-cache ulang tiap EXE berubah
-├── slot1.mcr              <-- Memory Card Slot 1 (131,072 byte, auto-create)
-├── slot2.mcr              <-- Memory Card Slot 2 (131,072 byte, auto-create)
-├── settings.cfg           <-- Pengaturan tampilan, FPS, volume, bahasa, dan variant=id/en
-└── launcher.log           <-- Log diagnostik lengkap (patcher, backend PE64, runtime)
+├── hmgame.dll             <-- Diambil dari %APPDATA%\Penyu\HarvestMoonBTN\code\hmgame.dll
+├── patch_id.hmp           <-- Diambil dari %APPDATA%\Penyu\HarvestMoonBTN\code\patch_id.hmp
+├── patch_en.hmp           <-- Opsional (untuk mode variant=en)
+├── disc/
+│   └── disc.bin           <-- Disc PS1 USA original (atau file hasil ekstrak)
+├── cache/                 <-- Otomatis di-patch ulang tiap .hmp berubah
+├── slot1.mcr / slot2.mcr  <-- Memory Card (131,072 byte, auto-create)
+├── settings.cfg           <-- Pengaturan layar, FPS, volume, bahasa, variant=id/en
+└── launcher.log           <-- Log diagnostik lengkap
 ```
 
-## Cara Update EXE di Masa Depan
+### Mode v1.x (Fallback otomatis jika `hmgame.dll` tidak ada)
+```text
+/data/HMBTN_Launcher/
+├── HarvestMoonBTN.exe     <-- Build v1.x monolith dengan container HMBTNHPS
+└── disc/disc.bin
+```
 
-1. Kirim file `HarvestMoonBTN.exe` terbaru via FTP ke `/data/HMBTN_Launcher/HarvestMoonBTN.exe`.
-2. Jalankan aplikasi **Harvest Moon: BTN Launcher** di PS4.
-3. Launcher otomatis mendeteksi perubahan `HarvestMoonBTN.exe`, menerapkan container patch `HMBTNHPS` terhadap `/data/HMBTN_Launcher/disc/` ke `/data/HMBTN_Launcher/cache/`, lalu menjalankan kode x86-64 terbaru langsung via bridge `ms_abi`.
+## Cara Update v2.0+ di Masa Depan (1-Klik OTA Downloader)
 
-## Memilih Versi Bahasa Game (`ID` / `EN`)
+Jalankan **`HMBTN_Updater.bat`** (GUI Windows, tanpa perlu install library tambahan) atau lewat CLI:
 
-- Default: **Indonesia (`gameid`, `variant=1`)**.
-- Untuk menjalankan versi **English (`gameen`)**, tambahkan baris `variant=en` di `/data/HMBTN_Launcher/settings.cfg`.
-- Menu in-game tetap dapat dibuka kapan saja dengan **L3 + R3** atau **L1 + R1 + Touchpad**.
+```powershell
+python E:\PS4\hmbtn-launcher\tools\hmbtn_updater.py --check
+python E:\PS4\hmbtn-launcher\tools\hmbtn_updater.py --download
+python E:\PS4\hmbtn-launcher\tools\hmbtn_updater.py --download --push-ps4 --ps4-ip 10.0.0.90
+```
+
+Alat ini otomatis membaca manifest `hmbtn-loader.json`, membandingkan SHA-256 lokal untuk `hmgame.dll`, `patch_id.hmp`, dan `patch_en.hmp`, hanya mengunduh file yang berubah dengan verifikasi SHA-256, lalu dapat langsung mengirimnya ke `/data/HMBTN_Launcher/` di PS4 lewat FTP.
+
+## Memilih Versi Bahasa Game (`ID` / `EN`) & Kontrol
+
+- Default: **Indonesia (`gameid`, `variant=1`)**. Untuk English (`gameen`), tambahkan `variant=en` di `/data/HMBTN_Launcher/settings.cfg`.
+- Menu in-game: tekan **L3 + R3** atau **L1 + R1 + Touchpad**.
 
 ## Build PS4 PKG
 

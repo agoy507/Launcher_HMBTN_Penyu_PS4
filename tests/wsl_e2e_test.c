@@ -157,7 +157,7 @@ static void progress_cb(void *ctx, const char *line, unsigned pct)
 int main(int argc, char **argv)
 {
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <HarvestMoonBTN.exe> <disc_dir> <cache_dir> [variant_id] [frames]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <pe_path> <disc_dir> <cache_dir> [variant_id] [frames] [patch_path]\n", argv[0]);
         return 2;
     }
     const char *exe_path = argv[1];
@@ -165,12 +165,13 @@ int main(int argc, char **argv)
     const char *cache_dir = argv[3];
     const uint32_t variant_id = argc >= 5 ? (uint32_t)strtoul(argv[4], NULL, 10) : 1u;
     const uint32_t max_frames = argc >= 6 ? (uint32_t)strtoul(argv[5], NULL, 10) : 300u;
+    const char *patch_path = argc >= 7 ? argv[6] : exe_path;
 
     char err[512] = {0};
     HmbtnPatchedLayout layout;
 
-    fprintf(stderr, "=== Phase 1: HMBTNHPS Patcher (cold build) ===\n");
-    if (!hmbtn_patcher_prepare(exe_path, disc_dir, cache_dir, variant_id,
+    fprintf(stderr, "=== Phase 1: HMBTNHPS/HMBTNHP1 Patcher (cold build) ===\n");
+    if (!hmbtn_patcher_prepare(patch_path, disc_dir, cache_dir, variant_id,
                                &layout, progress_cb, NULL, stderr, err, sizeof err)) {
         fprintf(stderr, "PATCH FAILED: %s\n", err);
         return 1;
@@ -178,9 +179,9 @@ int main(int argc, char **argv)
     fprintf(stderr, "Patch OK: variant=%u targets=%zu from_cache=%d\n",
             layout.variant_id, layout.count, layout.from_cache ? 1 : 0);
 
-    fprintf(stderr, "=== Phase 2: HMBTNHPS Patcher (warm cache HIT check) ===\n");
+    fprintf(stderr, "=== Phase 2: HMBTNHPS/HMBTNHP1 Patcher (warm cache HIT check) ===\n");
     HmbtnPatchedLayout layout2;
-    if (!hmbtn_patcher_prepare(exe_path, disc_dir, cache_dir, variant_id,
+    if (!hmbtn_patcher_prepare(patch_path, disc_dir, cache_dir, variant_id,
                                &layout2, progress_cb, NULL, stderr, err, sizeof err) ||
         !layout2.from_cache) {
         fprintf(stderr, "CACHE HIT CHECK FAILED: %s\n", err);

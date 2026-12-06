@@ -12,10 +12,19 @@
 #include <sys/stat.h>
 
 #define DATA_ROOT "/data/HMBTN_Launcher"
-#define EXE_PATH DATA_ROOT "/HarvestMoonBTN.exe"
+#define DLL_V2_PATH DATA_ROOT "/hmgame.dll"
+#define PATCH_ID_V2_PATH DATA_ROOT "/patch_id.hmp"
+#define PATCH_EN_V2_PATH DATA_ROOT "/patch_en.hmp"
+#define EXE_V1_PATH DATA_ROOT "/HarvestMoonBTN.exe"
 #define DISC_DIRECTORY DATA_ROOT "/disc"
 #define CACHE_DIRECTORY DATA_ROOT "/cache"
 #define SETTINGS_PATH DATA_ROOT "/settings.cfg"
+
+static bool file_exists(const char *path)
+{
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
 
 static struct {
     PenyuHost host;
@@ -128,12 +137,12 @@ static uint32_t load_preferred_variant(void)
 
 static void on_patch_progress(void *context, const char *status_line, unsigned percent)
 {
-    (void)context;
+    const char *patch_label = context ? (const char *)context : DATA_ROOT;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER",
+        "HMBTN DYNAMIC LAUNCHER v1.1",
         status_line,
-        "EXE: " EXE_PATH,
+        patch_label,
         "DISC: " DISC_DIRECTORY,
         (int)percent);
 }
@@ -226,21 +235,41 @@ int main(void)
         err[0] = '\0';
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER",
-            "CHECKING HARVESTMOONBTN.EXE...",
-            "DATA: " DATA_ROOT,
-            "DISC: " DISC_DIRECTORY,
+            "HMBTN DYNAMIC LAUNCHER v1.1",
+            "CHECKING GAME FILES...",
+            "V2.0: hmgame.dll + patch_id.hmp",
+            "V1.X: HarvestMoonBTN.exe",
             5);
 
-        struct stat st;
-        if (stat(EXE_PATH, &st) != 0 || !S_ISREG(st.st_mode)) {
-            report("HMBTN Launcher: missing " EXE_PATH);
+        const char *pe_path = NULL;
+        const char *patch_path = NULL;
+        const char *mode_label = NULL;
+
+        if (file_exists(DLL_V2_PATH)) {
+            pe_path = DLL_V2_PATH;
+            if (preferred_variant == 0u && file_exists(PATCH_EN_V2_PATH))
+                patch_path = PATCH_EN_V2_PATH;
+            else if (file_exists(PATCH_ID_V2_PATH))
+                patch_path = PATCH_ID_V2_PATH;
+            else if (file_exists(PATCH_EN_V2_PATH))
+                patch_path = PATCH_EN_V2_PATH;
+            mode_label = "MODE: V2.0 (hmgame.dll + .hmp)";
+        } else if (file_exists(EXE_V1_PATH)) {
+            pe_path = EXE_V1_PATH;
+            patch_path = EXE_V1_PATH;
+            mode_label = "MODE: V1.X (HarvestMoonBTN.exe)";
+        }
+
+        if (!pe_path || !patch_path) {
+            report("HMBTN Launcher: missing game/patch files in " DATA_ROOT);
             const int retry = penyu_launcher_video_wait_prompt(
                 launcher.video,
                 "HMBTN LAUNCHER - SETUP REQUIRED",
-                "FILE NOT FOUND: " EXE_PATH,
-                "1. UPLOAD HarvestMoonBTN.exe TO " DATA_ROOT "/",
-                "2. UPLOAD disc.bin OR DISC FILES TO " DISC_DIRECTORY "/",
+                !pe_path
+                    ? "UPLOAD hmgame.dll (V2.0) OR HarvestMoonBTN.exe (V1.X)"
+                    : "FOUND hmgame.dll BUT MISSING patch_id.hmp / patch_en.hmp",
+                "TARGET FOLDER: " DATA_ROOT "/",
+                "DISC FOLDER: " DISC_DIRECTORY "/disc.bin",
                 "[X] RETRY    [O] EXIT");
             if (retry)
                 continue;
@@ -248,8 +277,13 @@ int main(void)
             return EXIT_SUCCESS;
         }
 
-        if (!hmbtn_patcher_prepare(EXE_PATH, DISC_DIRECTORY, CACHE_DIRECTORY,
-                                   preferred_variant, &layout, on_patch_progress, NULL,
+        fprintf(launcher.host.diagnostics,
+                "HMBTN Launcher: %s (pe=%s, patch=%s)\n", mode_label, pe_path, patch_path);
+        fflush(launcher.host.diagnostics);
+
+        if (!hmbtn_patcher_prepare(patch_path, DISC_DIRECTORY, CACHE_DIRECTORY,
+                                   preferred_variant, &layout, on_patch_progress,
+                                   (void *)mode_label,
                                    launcher.host.diagnostics, err, sizeof err)) {
             const int retry = penyu_launcher_video_wait_prompt(
                 launcher.video,
@@ -266,10 +300,10 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER",
-            "LOADING PE64 EXECUTABLE...",
+            "HMBTN DYNAMIC LAUNCHER v1.1",
+            "LOADING PE64 MODULE...",
+            mode_label,
             layout.from_cache ? "ASSETS: CACHED" : "ASSETS: FRESHLY PATCHED",
-            "LINKING HOST BRIDGE...",
             95);
 
         if (!penyu_disc_open_assets(&launcher.disc, CACHE_DIRECTORY, layout.assets, layout.count)) {
@@ -289,7 +323,7 @@ int main(void)
         }
         launcher.host.disc = &launcher.disc;
 
-        if (!pe64_load_file(EXE_PATH, &launcher.pe, hmbtn_pe64_resolve_import, NULL,
+        if (!pe64_load_file(pe_path, &launcher.pe, hmbtn_pe64_resolve_import, NULL,
                             launcher.host.diagnostics, err, sizeof err) ||
             !hmbtn_pe64_install_hooks(&launcher.pe, launcher.host.diagnostics, err, sizeof err) ||
             !pe64_finalize_protections(&launcher.pe, launcher.host.diagnostics, err, sizeof err)) {
@@ -299,7 +333,7 @@ int main(void)
             const int retry = penyu_launcher_video_wait_prompt(
                 launcher.video,
                 "HMBTN LAUNCHER - PE64 LOAD ERROR",
-                err[0] ? err : "CANNOT LOAD HARVESTMOONBTN.EXE",
+                err[0] ? err : "CANNOT LOAD PE64 MODULE",
                 "SEE " DATA_ROOT "/launcher.log FOR EXACT CODE",
                 "ENSURE GOLDHEN IS ACTIVE",
                 "[X] RETRY    [O] EXIT");

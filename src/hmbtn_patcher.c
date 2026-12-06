@@ -376,79 +376,119 @@ bool hmbtn_patcher_prepare(const char *exe_path,
     }
     const uint64_t exe_size = (uint64_t)file_len_signed;
 
-    /* 1. Read 16-byte HMBTNHPS footer */
-    uint8_t footer[16];
-    if (fseeko(exe, (off_t)(exe_size - 16u), SEEK_SET) != 0 ||
-        fread(footer, 1, 16, exe) != 16) {
+    /* 1. Detect either standalone HMBTNHP1 (.hmp v2.0+) or appended HMBTNHPS (EXE v1.x) */
+    uint8_t head8[8];
+    if (fseeko(exe, 0, SEEK_SET) != 0 || fread(head8, 1, 8, exe) != 8) {
         fclose(exe);
-        set_error(err_buf, err_cap, log, "cannot read HMBTNHPS footer");
-        return false;
-    }
-    if (memcmp(footer, "HMBTNHPS", 8) != 0) {
-        fclose(exe);
-        set_error(err_buf, err_cap, log, "EXE does not contain HMBTNHPS patch footer");
-        return false;
-    }
-    const uint64_t pack_offset = rd_u64(footer + 8);
-    const uint64_t footer_offset = exe_size - 16u;
-    if (pack_offset >= footer_offset || footer_offset - pack_offset < 20u ||
-        footer_offset - pack_offset > 64u * 1024u * 1024u) {
-        fclose(exe);
-        set_error(err_buf, err_cap, log, "invalid HMBTNHPS pack offset %" PRIu64, pack_offset);
+        set_error(err_buf, err_cap, log, "cannot read patch header");
         return false;
     }
 
-    const size_t pack_size = (size_t)(footer_offset - pack_offset);
-    uint8_t *pack = malloc(pack_size);
-    if (!pack) {
-        fclose(exe);
-        set_error(err_buf, err_cap, log, "out of memory reading patch pack (%zu bytes)", pack_size);
-        return false;
-    }
-    if (fseeko(exe, (off_t)pack_offset, SEEK_SET) != 0 ||
-        fread(pack, 1, pack_size, exe) != pack_size) {
-        free(pack);
-        fclose(exe);
-        set_error(err_buf, err_cap, log, "cannot read HMBTNHPS pack payload");
-        return false;
-    }
-    fclose(exe);
-    exe = NULL;
-
-    const uint32_t pack_crc32 = hmbtn_crc32(pack, pack_size);
-    const uint32_t variant_count = rd_u32(pack);
-    if (variant_count == 0 || variant_count > MAX_PATCH_VARIANTS ||
-        4u + (size_t)variant_count * 16u > pack_size) {
-        free(pack);
-        set_error(err_buf, err_cap, log, "invalid variant count %u in patch pack", variant_count);
-        return false;
-    }
-
-    /* 2. Locate preferred variant (or fallback to first variant) */
+    uint64_t pack_offset = 0;
+    uint8_t *pack = NULL;
+    size_t pack_size = 0;
     uint32_t chosen_id = 0;
     uint64_t item_offset = 0;
     uint32_t item_size = 0;
-    bool found_variant = false;
-    for (uint32_t i = 0; i < variant_count; ++i) {
-        const uint8_t *rec = pack + 4u + (size_t)i * 16u;
-        const uint32_t vid = rd_u32(rec);
-        const uint64_t ioff = rd_u64(rec + 4);
-        const uint32_t isz = rd_u32(rec + 12);
-        if (vid == preferred_variant_id || !found_variant) {
-            chosen_id = vid;
-            item_offset = ioff;
-            item_size = isz;
-            found_variant = true;
-            if (vid == preferred_variant_id)
-                break;
+
+    if (memcmp(head8, "HMBTNHP1", 8) == 0) {
+        /* Standalone v2.0+ .hmp file: entire file is a single HMBTNHP1 variant item */
+        if (exe_size < 24u || exe_size > 64u * 1024u * 1024u) {
+            fclose(exe);
+            set_error(err_buf, err_cap, log, "invalid standalone HMBTNHP1 file size");
+            return false;
+        }
+        pack_size = (size_t)exe_size;
+        pack = malloc(pack_size);
+        if (!pack) {
+            fclose(exe);
+            set_error(err_buf, err_cap, log, "out of memory reading HMP (%zu bytes)", pack_size);
+            return false;
+        }
+        if (fseeko(exe, 0, SEEK_SET) != 0 || fread(pack, 1, pack_size, exe) != pack_size) {
+            free(pack);
+            fclose(exe);
+            set_error(err_buf, err_cap, log, "cannot read standalone HMP payload");
+            return false;
+        }
+        fclose(exe);
+        exe = NULL;
+        chosen_id = rd_u32(pack + 12);
+        item_offset = 0;
+        item_size = (uint32_t)pack_size;
+    } else {
+        /* Monolithic v1.x EXE with 16-byte HMBTNHPS footer */
+        uint8_t footer[16];
+        if (fseeko(exe, (off_t)(exe_size - 16u), SEEK_SET) != 0 ||
+            fread(footer, 1, 16, exe) != 16) {
+            fclose(exe);
+            set_error(err_buf, err_cap, log, "cannot read HMBTNHPS footer");
+            return false;
+        }
+        if (memcmp(footer, "HMBTNHPS", 8) != 0) {
+            fclose(exe);
+            set_error(err_buf, err_cap, log, "file has neither HMBTNHP1 header nor HMBTNHPS footer");
+            return false;
+        }
+        pack_offset = rd_u64(footer + 8);
+        const uint64_t footer_offset = exe_size - 16u;
+        if (pack_offset >= footer_offset || footer_offset - pack_offset < 20u ||
+            footer_offset - pack_offset > 64u * 1024u * 1024u) {
+            fclose(exe);
+            set_error(err_buf, err_cap, log, "invalid HMBTNHPS pack offset %" PRIu64, pack_offset);
+            return false;
+        }
+
+        pack_size = (size_t)(footer_offset - pack_offset);
+        pack = malloc(pack_size);
+        if (!pack) {
+            fclose(exe);
+            set_error(err_buf, err_cap, log, "out of memory reading patch pack (%zu bytes)", pack_size);
+            return false;
+        }
+        if (fseeko(exe, (off_t)pack_offset, SEEK_SET) != 0 ||
+            fread(pack, 1, pack_size, exe) != pack_size) {
+            free(pack);
+            fclose(exe);
+            set_error(err_buf, err_cap, log, "cannot read HMBTNHPS pack payload");
+            return false;
+        }
+        fclose(exe);
+        exe = NULL;
+
+        const uint32_t variant_count = rd_u32(pack);
+        if (variant_count == 0 || variant_count > MAX_PATCH_VARIANTS ||
+            4u + (size_t)variant_count * 16u > pack_size) {
+            free(pack);
+            set_error(err_buf, err_cap, log, "invalid variant count %u in patch pack", variant_count);
+            return false;
+        }
+
+        /* 2. Locate preferred variant (or fallback to first variant) */
+        bool found_variant = false;
+        for (uint32_t i = 0; i < variant_count; ++i) {
+            const uint8_t *rec = pack + 4u + (size_t)i * 16u;
+            const uint32_t vid = rd_u32(rec);
+            const uint64_t ioff = rd_u64(rec + 4);
+            const uint32_t isz = rd_u32(rec + 12);
+            if (vid == preferred_variant_id || !found_variant) {
+                chosen_id = vid;
+                item_offset = ioff;
+                item_size = isz;
+                found_variant = true;
+                if (vid == preferred_variant_id)
+                    break;
+            }
+        }
+        if (!found_variant || item_size < 24u || item_offset > pack_size ||
+            item_size > pack_size - item_offset) {
+            free(pack);
+            set_error(err_buf, err_cap, log, "patch variant table range invalid");
+            return false;
         }
     }
-    if (!found_variant || item_size < 24u || item_offset > pack_size ||
-        item_size > pack_size - item_offset) {
-        free(pack);
-        set_error(err_buf, err_cap, log, "patch variant table range invalid");
-        return false;
-    }
+
+    const uint32_t pack_crc32 = hmbtn_crc32(pack, pack_size);
 
     const uint8_t *item = pack + item_offset;
     if (memcmp(item, "HMBTNHP1", 8) != 0) {

@@ -91,6 +91,17 @@ uint32_t penyu_host_config(uint64_t context, uint64_t operation)
     case 0x501:
         return config->record_route != NULL;
     default:
+        if ((command & 0xffff0000u) == 0x2e030000u) {
+            static uint64_t rng_state = UINT64_C(0x9e3779b97f4a7c15);
+            rng_state += ((uint64_t)host->video.frame_no * UINT64_C(0xd1b54a32d192ed03)) ^
+                         UINT64_C(0x9e3779b97f4a7c15);
+            uint64_t z = rng_state + UINT64_C(0x9e3779b97f4a7c15);
+            z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+            z ^= z >> 31;
+            const uint32_t out = (uint32_t)z;
+            return out ? out : 1u;
+        }
         if ((command & 0xfffffff0u) == 0x600) {
             config->music_muted = (command & 15u) == 1;
             if (config->set_music_muted)
