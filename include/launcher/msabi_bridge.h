@@ -39,6 +39,12 @@ wasm_rt_trap_t hmbtn_pe64_run_module(Pe64Image *img,
                                      char *err_buf,
                                      size_t err_cap);
 
+/*
+ * Read the current WASM shadow stack pointer (w2c_g0 at instance+0x08).
+ * Verifies runtime layout invariant (g_active_memory == instance + 0x10).
+ */
+bool hmbtn_pe64_get_guest_sp(const PenyuHost *host, uint32_t *out_sp);
+
 #ifdef __cplusplus
 }
 #endif

@@ -17,7 +17,7 @@ LLVM_BIN = Path(os.environ.get("LLVM_BIN", r"C:\Program Files\LLVM\bin")).resolv
 
 TITLE_ID = "HMBT00003"
 CONTENT_ID = f"UP0000-{TITLE_ID}_00-HMBTNLAUNCHER001"
-VERSION = "01.05"
+VERSION = "01.07"
 TITLE = "Harvest Moon: BTN Launcher"
 TARGET_TRIPLE = "x86_64-pc-freebsd12-elf"
 
@@ -25,6 +25,7 @@ SOURCES = [
     "src/tinfl.c",
     "src/hmbtn_ota.c",
     "src/hmbtn_patcher.c",
+    "src/hmbtn_savestate.c",
     "src/pe64_loader.c",
     "src/msabi_bridge.c",
     "src/host/penyu_disc.c",
@@ -128,6 +129,8 @@ def main() -> int:
             "libSceNet.so",
             "libSceSsl.so",
             "libSceHttp.so",
+            "libSceAppInstUtil.so",
+            "libSceBgft.so",
         )
     ]
     run_cmd([

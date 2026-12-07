@@ -107,6 +107,21 @@ static PenyuGuestMemory bridge_guest_memory_cb(void *context)
     };
 }
 
+bool hmbtn_pe64_get_guest_sp(const PenyuHost *host, uint32_t *out_sp)
+{
+    if (!host || !host->guest_context || !g_active_memory || !g_active_memory->data || !out_sp)
+        return false;
+    const uintptr_t inst_addr = (uintptr_t)host->guest_context;
+    const uintptr_t mem_addr = (uintptr_t)g_active_memory;
+    if (mem_addr != inst_addr + 0x10u)
+        return false;
+    const uint32_t sp = *(const uint32_t *)(const void *)(inst_addr + 0x08u);
+    if (sp == 0u || (uint64_t)sp > g_active_memory->size)
+        return false;
+    *out_sp = sp;
+    return true;
+}
+
 /* ---- ms_abi WASM runtime & TLS hooks ---- */
 
 static __attribute__((ms_abi)) _Noreturn void bridge_wasm_rt_trap(uint32_t code)

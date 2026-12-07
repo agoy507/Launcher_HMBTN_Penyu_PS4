@@ -1,5 +1,6 @@
 #include "launcher/hmbtn_ota.h"
 #include "launcher/hmbtn_patcher.h"
+#include "launcher/hmbtn_savestate.h"
 #include "launcher/msabi_bridge.h"
 #include "launcher/pe64_loader.h"
 #include "penyu_launcher_video.h"
@@ -7,11 +8,13 @@
 #include "port_base/penyu_memory_card.h"
 
 #include <errno.h>
+#include <orbis/libkernel.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
+#define LAUNCHER_VERSION_TAG "v1.7.0"
 #define DATA_ROOT "/data/HMBTN_Launcher"
 #define DLL_V2_PATH DATA_ROOT "/hmgame.dll"
 #define PATCH_ID_V2_PATH DATA_ROOT "/patch_id.hmp"
@@ -19,6 +22,7 @@
 #define EXE_V1_PATH DATA_ROOT "/HarvestMoonBTN.exe"
 #define DISC_DIRECTORY DATA_ROOT "/disc"
 #define CACHE_DIRECTORY DATA_ROOT "/cache"
+#define STATES_DIRECTORY DATA_ROOT "/states"
 #define SETTINGS_PATH DATA_ROOT "/settings.cfg"
 
 static bool file_exists(const char *path)
@@ -38,6 +42,7 @@ static struct {
     PenyuSpu spu;
     PenyuXaStream xa;
     Pe64Image pe;
+    HmbtnSaveStateCtx savestate;
     FILE *log;
 } launcher;
 
@@ -79,6 +84,69 @@ static void on_menu_quit(void *context)
     report("HMBTN Launcher: user requested quit from menu");
     cleanup_all();
     _Exit(0);
+}
+
+static bool on_menu_state_exists(void *context, int slot)
+{
+    (void)context;
+    return hmbtn_savestate_slot_exists(&launcher.savestate, slot);
+}
+
+static void on_menu_state_save(void *context, int slot)
+{
+    (void)context;
+    hmbtn_savestate_request(&launcher.savestate, HMBTN_SS_OP_SAVE, slot);
+}
+
+static void on_menu_state_load(void *context, int slot)
+{
+    (void)context;
+    hmbtn_savestate_request(&launcher.savestate, HMBTN_SS_OP_LOAD, slot);
+}
+
+static void on_menu_state_tick(void *context)
+{
+    (void)context;
+    hmbtn_savestate_tick_frame(&launcher.savestate);
+}
+
+static void on_host_service_requests(void *context)
+{
+    (void)context;
+    hmbtn_savestate_service(&launcher.savestate, &launcher.host);
+}
+
+static void on_savestate_notify(void *context, HmbtnSaveStateStatus status, int slot)
+{
+    (void)context;
+    const bool en = penyu_launcher_video_is_english(launcher.video);
+    char msg[64];
+    switch (status) {
+    case HMBTN_SS_STATUS_SAVED:
+        snprintf(msg, sizeof msg, en ? "STATE %d SAVED!" : "STATE %d TERSIMPAN!", slot);
+        penyu_launcher_video_show_toast(launcher.video, msg, false);
+        break;
+    case HMBTN_SS_STATUS_LOADED:
+        snprintf(msg, sizeof msg, en ? "STATE %d LOADED!" : "STATE %d DIMUAT!", slot);
+        penyu_launcher_video_show_toast(launcher.video, msg, false);
+        break;
+    case HMBTN_SS_STATUS_EMPTY:
+        snprintf(msg, sizeof msg, en ? "SLOT %d IS EMPTY" : "SLOT %d KOSONG", slot);
+        penyu_launcher_video_show_toast(launcher.video, msg, true);
+        break;
+    case HMBTN_SS_STATUS_INCOMPATIBLE:
+        snprintf(msg, sizeof msg, en ? "STATE %d MISMATCH" : "STATE %d TIDAK COCOK", slot);
+        penyu_launcher_video_show_toast(launcher.video, msg, true);
+        break;
+    case HMBTN_SS_STATUS_UNAVAILABLE:
+        snprintf(msg, sizeof msg, en ? "CANNOT USE HERE" : "TIDAK BISA DI SCENE INI");
+        penyu_launcher_video_show_toast(launcher.video, msg, true);
+        break;
+    default:
+        snprintf(msg, sizeof msg, en ? "STATE %d ERROR" : "STATE %d GAGAL", slot);
+        penyu_launcher_video_show_toast(launcher.video, msg, true);
+        break;
+    }
 }
 
 static bool discard_pcm(void *context, const int16_t *stereo, size_t frames)
@@ -157,10 +225,22 @@ static void on_ota_progress(void *context, const char *line1, const char *line2,
     (void)context;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.5",
+        "HMBTN DYNAMIC LAUNCHER v1.7",
         line1,
         line2,
         "SERVER: sipenyu.attractively.site",
+        percent);
+}
+
+static void on_selfupdate_progress(void *context, const char *line1, const char *line2, int percent)
+{
+    (void)context;
+    penyu_launcher_video_show_status(
+        launcher.video,
+        "HMBTN LAUNCHER - SELF UPDATE",
+        line1,
+        line2,
+        "GITHUB: agoy507/Launcher_HMBTN_Penyu_PS4",
         percent);
 }
 
@@ -175,7 +255,7 @@ static void on_patch_progress(void *context, const char *status_line, unsigned p
     const char *patch_label = context ? (const char *)context : DATA_ROOT;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.5",
+        "HMBTN DYNAMIC LAUNCHER v1.7",
         status_line,
         patch_label,
         "DISC: " DISC_DIRECTORY,
@@ -236,9 +316,15 @@ static bool init_base_services(bool persistent_state)
     const PenyuLauncherMenuCallbacks menu_callbacks = {
         .set_volume = on_menu_volume,
         .request_quit = on_menu_quit,
+        .state_slot_exists = on_menu_state_exists,
+        .request_state_save = on_menu_state_save,
+        .request_state_load = on_menu_state_load,
+        .tick_state_frame = on_menu_state_tick,
         .context = NULL,
         .settings_path = persistent_state ? SETTINGS_PATH : NULL,
     };
+    launcher.host.config.service_requests = on_host_service_requests;
+    launcher.host.config.service_context = NULL;
     penyu_launcher_video_set_menu_callbacks(launcher.video, &menu_callbacks);
     return true;
 }
@@ -270,6 +356,63 @@ int main(void)
     for (;;) {
         err[0] = '\0';
         if (persistent_state && ota_enabled) {
+            HmbtnGithubRelease gh_rel;
+            if (hmbtn_ota_check_github_release_ps4(LAUNCHER_VERSION_TAG, &gh_rel,
+                                                   launcher.host.diagnostics)) {
+                char l1[96], l2[96], l3[96];
+                snprintf(l1, sizeof l1, "UPDATE LAUNCHER BARU: %s (LOKAL: %s)",
+                         gh_rel.tag_name, LAUNCHER_VERSION_TAG);
+                snprintf(l2, sizeof l2, "UNDUH & INSTALL OTOMATIS DARI GITHUB");
+                if (gh_rel.asset_size > 0u) {
+                    snprintf(l3, sizeof l3, "PKG: %.1f MB -> /data/pkg/",
+                             (double)gh_rel.asset_size / 1048576.0);
+                } else {
+                    snprintf(l3, sizeof l3, "TARGET: " HMBTN_PKG_DEST_PATH);
+                }
+                const int do_update = penyu_launcher_video_wait_prompt(
+                    launcher.video,
+                    "HMBTN LAUNCHER - UPDATE TERSEDIA",
+                    l1, l2, l3,
+                    "[X] UPDATE SEKARANG    [O] LEWATI");
+                if (do_update) {
+                    const HmbtnSelfUpdateResult ures = hmbtn_ota_download_and_install_pkg_ps4(
+                        &gh_rel, on_selfupdate_progress, on_ota_cancel_check, NULL,
+                        launcher.host.diagnostics);
+                    if (ures == HMBTN_SELFUPDATE_BGFT_STARTED) {
+                        penyu_launcher_video_show_status(
+                            launcher.video,
+                            "HMBTN LAUNCHER - SELF UPDATE",
+                            "INSTALL OTOMATIS DIMULAI (BGFT)!",
+                            "KELUAR KE XMB UNTUK MENYELESAIKAN INSTALL...",
+                            "BUKA ULANG LAUNCHER SETELAH NOTIFIKASI SELESAI",
+                            100);
+                        sceKernelUsleep(1800000u);
+                        cleanup_all();
+                        _Exit(0);
+                    } else if (ures == HMBTN_SELFUPDATE_SAVED_TO_DATA_PKG) {
+                        const int cont = penyu_launcher_video_wait_prompt(
+                            launcher.video,
+                            "HMBTN LAUNCHER - PKG TERSIMPAN",
+                            "PKG BARU SUDAH DISIMPAN DI /data/pkg/",
+                            "INSTALL LEWAT GOLDHEN -> PACKAGE INSTALLER",
+                            HMBTN_PKG_DEST_PATH,
+                            "[X] LANJUT MAIN    [O] KELUAR KE XMB");
+                        if (!cont) {
+                            cleanup_all();
+                            _Exit(0);
+                        }
+                    } else if (ures == HMBTN_SELFUPDATE_FAILED) {
+                        penyu_launcher_video_wait_prompt(
+                            launcher.video,
+                            "HMBTN LAUNCHER - UPDATE GAGAL",
+                            "GAGAL MENGUNDUH PKG DARI GITHUB",
+                            "CEK KONEKSI ATAU LOG DI /data/HMBTN_Launcher/",
+                            "LANJUT MEMAKAI VERSI SAAT INI",
+                            "[X] LANJUT MAIN    [O] LANJUT MAIN");
+                    }
+                }
+            }
+
             const HmbtnOtaResult ota_res = hmbtn_ota_sync_ps4(
                 DATA_ROOT, preferred_variant,
                 on_ota_progress, on_ota_cancel_check, NULL,
@@ -280,7 +423,7 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.5",
+            "HMBTN DYNAMIC LAUNCHER v1.7",
             "CHECKING GAME FILES...",
             "V2.0: hmgame.dll + patch_id.hmp",
             "V1.X: HarvestMoonBTN.exe",
@@ -345,7 +488,7 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.5",
+            "HMBTN DYNAMIC LAUNCHER v1.7",
             "LOADING PE64 MODULE...",
             mode_label,
             layout.from_cache ? "ASSETS: CACHED" : "ASSETS: FRESHLY PATCHED",
@@ -386,6 +529,13 @@ int main(void)
                 continue;
             cleanup_all();
             return EXIT_FAILURE;
+        }
+
+        if (persistent_state) {
+            hmbtn_savestate_init(&launcher.savestate, STATES_DIRECTORY,
+                                 layout.variant_id, layout.pack_crc32,
+                                 launcher.host.diagnostics);
+            hmbtn_savestate_set_notify(&launcher.savestate, on_savestate_notify, NULL);
         }
 
         fprintf(launcher.host.diagnostics,

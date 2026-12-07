@@ -10,8 +10,13 @@
 extern "C" {
 #endif
 
-#define HMBTN_OTA_MANIFEST_URL "https://sipenyu.attractively.site/files/hmbtn-loader.json"
-#define HMBTN_OTA_BASE_URL     "https://sipenyu.attractively.site/files/"
+#define HMBTN_OTA_MANIFEST_URL       "https://sipenyu.attractively.site/files/hmbtn-loader.json"
+#define HMBTN_OTA_BASE_URL           "https://sipenyu.attractively.site/files/"
+#define HMBTN_GITHUB_RELEASE_API_URL "https://api.github.com/repos/agoy507/Launcher_HMBTN_Penyu_PS4/releases/latest"
+#define HMBTN_PKG_CONTENT_ID         "UP0000-HMBT00003_00-HMBTNLAUNCHER001"
+#define HMBTN_PKG_TITLE_ID           "HMBT00003"
+#define HMBTN_PKG_FILENAME           "UP0000-HMBT00003_00-HMBTNLAUNCHER001.pkg"
+#define HMBTN_PKG_DEST_PATH          "/data/pkg/" HMBTN_PKG_FILENAME
 
 typedef struct {
     uint32_t version;
@@ -34,6 +39,22 @@ typedef enum {
     HMBTN_OTA_SKIPPED_OFFLINE = 2,
     HMBTN_OTA_CANCELLED = 3,
 } HmbtnOtaResult;
+
+typedef struct {
+    char tag_name[32];
+    char asset_name[128];
+    char asset_url[512];
+    uint64_t asset_size;
+    char expected_sha256[65]; /* Optional 64-hex SHA-256 extracted from release body */
+    bool valid;
+} HmbtnGithubRelease;
+
+typedef enum {
+    HMBTN_SELFUPDATE_FAILED = 0,
+    HMBTN_SELFUPDATE_CANCELLED = 1,
+    HMBTN_SELFUPDATE_SAVED_TO_DATA_PKG = 2,
+    HMBTN_SELFUPDATE_BGFT_STARTED = 3,
+} HmbtnSelfUpdateResult;
 
 typedef void (*HmbtnOtaProgressFn)(void *ctx, const char *line1, const char *line2, int percent);
 typedef bool (*HmbtnOtaCancelFn)(void *ctx);
@@ -72,6 +93,29 @@ void hmbtn_ota_hash_cache_record(HmbtnOtaHashCache *cache,
 
 /* Parse hmbtn-loader.json text into HmbtnOtaManifest (ignores remote kill-switch fields). */
 bool hmbtn_ota_parse_manifest(const char *json_text, size_t json_len, HmbtnOtaManifest *out);
+
+/* GitHub Releases self-updater parsing & semver helpers (unit-tested on Linux/WSL). */
+bool hmbtn_ota_parse_semver(const char *tag, uint32_t *major, uint32_t *minor, uint32_t *patch);
+bool hmbtn_ota_is_newer_version(const char *remote_tag, const char *local_tag);
+bool hmbtn_ota_parse_github_release(const char *json_text, size_t json_len, HmbtnGithubRelease *out);
+
+/*
+ * Check GitHub Releases for a newer launcher PKG. Returns true only if a valid
+ * newer release with a .pkg asset is found (always fails soft if offline).
+ */
+bool hmbtn_ota_check_github_release_ps4(const char *current_tag,
+                                        HmbtnGithubRelease *out_release,
+                                        FILE *log);
+
+/*
+ * Download the release PKG (following GitHub 302 redirects), verify PS4 \x7fCNT
+ * magic + size + optional SHA-256 into /data/pkg/, and try libSceBgft auto-install.
+ */
+HmbtnSelfUpdateResult hmbtn_ota_download_and_install_pkg_ps4(const HmbtnGithubRelease *release,
+                                                             HmbtnOtaProgressFn progress,
+                                                             HmbtnOtaCancelFn is_cancelled,
+                                                             void *cb_ctx,
+                                                             FILE *log);
 
 /*
  * Check for updates on PS4 using libSceHttp/libSceSsl/libSceNet and download any

@@ -12,6 +12,10 @@ typedef struct PenyuLauncherVideo PenyuLauncherVideo;
 typedef struct {
     void (*set_volume)(void *context, int percent);
     void (*request_quit)(void *context);
+    bool (*state_slot_exists)(void *context, int slot);
+    void (*request_state_save)(void *context, int slot);
+    void (*request_state_load)(void *context, int slot);
+    void (*tick_state_frame)(void *context);
     void *context;
     const char *settings_path;
 } PenyuLauncherMenuCallbacks;
@@ -19,6 +23,8 @@ typedef struct {
 PenyuLauncherVideo *penyu_launcher_video_open(PenyuHost *host);
 void penyu_launcher_video_set_menu_callbacks(PenyuLauncherVideo *video,
                                              const PenyuLauncherMenuCallbacks *callbacks);
+void penyu_launcher_video_show_toast(PenyuLauncherVideo *video, const char *text, bool is_error);
+bool penyu_launcher_video_is_english(const PenyuLauncherVideo *video);
 /* Draw a launcher status/progress screen (percent < 0 hides the progress bar). */
 void penyu_launcher_video_show_status(PenyuLauncherVideo *video,
                                       const char *title,

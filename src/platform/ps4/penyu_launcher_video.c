@@ -34,8 +34,11 @@ typedef enum {
 enum {
     MENU_PAGE_MAIN = 0,
     MENU_PAGE_CHEATS = 1,
-    MAIN_ITEM_COUNT = 7,
+    MENU_PAGE_STATES = 2,
+    MAIN_ITEM_COUNT = 8,
     CHEAT_ITEM_COUNT = 9,
+    STATE_ITEM_COUNT = 4,
+    STATE_SLOT_COUNT = 5,
 };
 
 struct PenyuLauncherVideo {
@@ -101,6 +104,11 @@ struct PenyuLauncherVideo {
     int variant;
     int cheat_feedback_row;
     unsigned int cheat_feedback_frames;
+    int state_slot;
+    bool state_slot_used[STATE_SLOT_COUNT];
+    char toast_text[64];
+    bool toast_error;
+    unsigned int toast_frames;
 };
 
 static FILE *diagnostics(const PenyuLauncherVideo *video) {
@@ -364,17 +372,46 @@ static void draw_fps_hud(const PenyuLauncherVideo *video, uint32_t *buf, int bw,
     draw_text(video, buf, bw, bh, 10, 9, label, 130, 255, 140);
 }
 
+static void draw_toast_hud(PenyuLauncherVideo *video, uint32_t *buf, int bw, int bh) {
+    if (video->toast_frames == 0u || !video->toast_text[0]) {
+        return;
+    }
+    --video->toast_frames;
+    const int pad_w = (int)strlen(video->toast_text) * 6 + 10;
+    const int tx = bw - pad_w - 6;
+    const int ty = 6;
+    draw_rect_alpha(video, buf, bw, bh, tx, ty, pad_w, 13, 14, 18, 26, 215u);
+    if (video->toast_error) {
+        draw_border(video, buf, bw, bh, tx, ty, pad_w, 13, 235, 110, 95);
+        draw_text(video, buf, bw, bh, tx + 5, ty + 3, video->toast_text, 255, 160, 140);
+    } else {
+        draw_border(video, buf, bw, bh, tx, ty, pad_w, 13, 95, 220, 130);
+        draw_text(video, buf, bw, bh, tx + 5, ty + 3, video->toast_text, 150, 255, 170);
+    }
+}
+
+static void refresh_state_slots(PenyuLauncherVideo *video) {
+    for (int i = 0; i < STATE_SLOT_COUNT; ++i) {
+        video->state_slot_used[i] = video->callbacks.state_slot_exists
+            ? video->callbacks.state_slot_exists(video->callbacks.context, i + 1)
+            : false;
+    }
+}
+
 static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, int bw, int bh) {
     if (!video->menu_visible) {
         return;
     }
     const bool en = video->english;
-    const int item_count = (video->menu_page == MENU_PAGE_MAIN) ? MAIN_ITEM_COUNT : CHEAT_ITEM_COUNT;
+    const int item_count = (video->menu_page == MENU_PAGE_MAIN)
+        ? MAIN_ITEM_COUNT
+        : ((video->menu_page == MENU_PAGE_CHEATS) ? CHEAT_ITEM_COUNT : STATE_ITEM_COUNT);
     const int box_w = bw >= 320 ? 286 : (bw - 16);
     const int row_h = 15;
     const int header_h = 20;
     const int footer_h = 16;
-    const int box_h = header_h + item_count * row_h + footer_h + 10;
+    const int extra_h = (video->menu_page == MENU_PAGE_STATES) ? 16 : 0;
+    const int box_h = header_h + item_count * row_h + extra_h + footer_h + 10;
     const int bx = (bw - box_w) / 2;
     const int by = (bh - box_h) / 2;
 
@@ -385,7 +422,9 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
 
     const char *title = (video->menu_page == MENU_PAGE_MAIN)
         ? (en ? "HMBTN MENU - PS4" : "MENU HMBTN - PS4")
-        : (en ? "HMBTN CHEATS" : "MENU CHEAT HMBTN");
+        : ((video->menu_page == MENU_PAGE_CHEATS)
+            ? (en ? "HMBTN CHEATS" : "MENU CHEAT HMBTN")
+            : (en ? "SAVE / LOAD STATE" : "SIMPAN / MUAT STATE"));
     draw_text(video, buf, bw, bh, bx + 10, by + 7, title, 255, 225, 120);
 
     const int list_y = by + header_h + 4;
@@ -397,6 +436,7 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
             snprintf(vol_val, sizeof vol_val, "< %d%% >", video->volume_percent);
         }
         const char *labels[MAIN_ITEM_COUNT] = {
+            en ? "SAVE / LOAD STATE" : "SIMPAN / MUAT STATE",
             en ? "SHOW FPS" : "TAMPILKAN FPS",
             "VOLUME",
             en ? "CHEATS" : "CHEAT",
@@ -406,6 +446,7 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
             en ? "QUIT GAME" : "KELUAR GAME",
         };
         const char *values[MAIN_ITEM_COUNT] = {
+            ">",
             video->show_fps ? (en ? "< ON >" : "< NYALA >") : (en ? "< OFF >" : "< MATI >"),
             vol_val,
             ">",
@@ -428,6 +469,51 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
                                 sel ? 140 : 170, sel ? 255 : 210, sel ? 170 : 240);
             }
         }
+    } else if (video->menu_page == MENU_PAGE_STATES) {
+        const int slot = (video->state_slot >= 1 && video->state_slot <= STATE_SLOT_COUNT)
+                             ? video->state_slot : 1;
+        const bool used = video->state_slot_used[slot - 1];
+        char slot_val[32];
+        snprintf(slot_val, sizeof slot_val, "< SLOT %d > %s", slot,
+                 used ? (en ? "[USED]" : "[ADA]") : (en ? "[EMPTY]" : "[KOSONG]"));
+        const char *labels[STATE_ITEM_COUNT] = {
+            "SLOT",
+            en ? "SAVE STATE" : "SIMPAN STATE",
+            en ? "LOAD STATE" : "MUAT STATE",
+            en ? "BACK" : "KEMBALI",
+        };
+        const char *values[STATE_ITEM_COUNT] = {
+            slot_val,
+            "[X]",
+            used ? "[X]" : (en ? "[EMPTY]" : "[KOSONG]"),
+            "",
+        };
+        for (int i = 0; i < STATE_ITEM_COUNT; ++i) {
+            const int ry = list_y + i * row_h;
+            const bool sel = (i == video->menu_cursor);
+            if (sel) {
+                draw_rect_alpha(video, buf, bw, bh, bx + 6, ry - 1, box_w - 12, row_h - 1,
+                                60, 108, 168, 220u);
+            }
+            draw_text(video, buf, bw, bh, bx + 12, ry + 3, labels[i],
+                      sel ? 255 : 220, sel ? 245 : 225, sel ? 160 : 235);
+            if (values[i][0]) {
+                const bool dim = (i == 2 && !used);
+                draw_text_right(video, buf, bw, bh, bx + box_w - 12, ry + 3, values[i],
+                                dim ? 150 : (sel ? 140 : 170),
+                                dim ? 155 : (sel ? 255 : 210),
+                                dim ? 165 : (sel ? 170 : 240));
+            }
+        }
+        char summary[48];
+        snprintf(summary, sizeof summary, "SLOTS: 1:%s 2:%s 3:%s 4:%s 5:%s",
+                 video->state_slot_used[0] ? "OK" : "--",
+                 video->state_slot_used[1] ? "OK" : "--",
+                 video->state_slot_used[2] ? "OK" : "--",
+                 video->state_slot_used[3] ? "OK" : "--",
+                 video->state_slot_used[4] ? "OK" : "--");
+        draw_text(video, buf, bw, bh, bx + 12, list_y + STATE_ITEM_COUNT * row_h + 4,
+                  summary, 185, 220, 195);
     } else {
         const uint32_t enabled = video->host->config.enabled_cheats;
         const char *labels[CHEAT_ITEM_COUNT] = {
@@ -494,10 +580,17 @@ static void menu_step_main(PenyuLauncherVideo *video, uint32_t pressed) {
 
     switch (video->menu_cursor) {
     case 0:
+        if (ok || delta > 0) {
+            refresh_state_slots(video);
+            video->menu_page = MENU_PAGE_STATES;
+            video->menu_cursor = 0;
+        }
+        break;
+    case 1:
         video->show_fps = !video->show_fps;
         save_settings(video);
         break;
-    case 1:
+    case 2:
         if (delta < 0) {
             video->volume_percent = video->volume_percent <= 0 ? 100 : video->volume_percent - 20;
         } else {
@@ -506,33 +599,95 @@ static void menu_step_main(PenyuLauncherVideo *video, uint32_t pressed) {
         apply_volume(video);
         save_settings(video);
         break;
-    case 2:
+    case 3:
         if (ok || delta > 0) {
             video->menu_page = MENU_PAGE_CHEATS;
             video->menu_cursor = 0;
         }
         break;
-    case 3:
+    case 4:
         video->english = !video->english;
         save_settings(video);
         break;
-    case 4:
+    case 5:
         video->auto_ota = !video->auto_ota;
         save_settings(video);
         break;
-    case 5:
+    case 6:
         if (ok) {
             video->menu_visible = false;
             video->swallow_until_release = true;
         }
         break;
-    case 6:
+    case 7:
         if (ok) {
             save_settings(video);
             if (video->callbacks.request_quit) {
                 video->callbacks.request_quit(video->callbacks.context);
             }
             _Exit(0);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void menu_step_states(PenyuLauncherVideo *video, uint32_t pressed) {
+    const int delta = (pressed & PORT_BASE_BUTTON_RIGHT) ? 1
+                    : ((pressed & PORT_BASE_BUTTON_LEFT) ? -1 : 0);
+    const bool ok = (pressed & PORT_BASE_BUTTON_CROSS) != 0u;
+
+    if ((pressed & PORT_BASE_BUTTON_UP) != 0u) {
+        video->menu_cursor = (video->menu_cursor + STATE_ITEM_COUNT - 1) % STATE_ITEM_COUNT;
+        return;
+    }
+    if ((pressed & PORT_BASE_BUTTON_DOWN) != 0u) {
+        video->menu_cursor = (video->menu_cursor + 1) % STATE_ITEM_COUNT;
+        return;
+    }
+    if ((pressed & PORT_BASE_BUTTON_CIRCLE) != 0u) {
+        video->menu_page = MENU_PAGE_MAIN;
+        video->menu_cursor = 0;
+        return;
+    }
+    if (delta == 0 && !ok) {
+        return;
+    }
+    if (video->state_slot < 1 || video->state_slot > STATE_SLOT_COUNT) {
+        video->state_slot = 1;
+    }
+    switch (video->menu_cursor) {
+    case 0: {
+        const int step = delta != 0 ? delta : 1;
+        video->state_slot = ((video->state_slot - 1 + STATE_SLOT_COUNT + step) % STATE_SLOT_COUNT) + 1;
+        break;
+    }
+    case 1:
+        if (ok && video->callbacks.request_state_save) {
+            video->callbacks.request_state_save(video->callbacks.context, video->state_slot);
+            video->menu_visible = false;
+            video->swallow_until_release = true;
+        }
+        break;
+    case 2:
+        if (ok) {
+            if (!video->state_slot_used[video->state_slot - 1]) {
+                char msg[48];
+                snprintf(msg, sizeof msg, video->english ? "SLOT %d IS EMPTY" : "SLOT %d KOSONG",
+                         video->state_slot);
+                penyu_launcher_video_show_toast(video, msg, true);
+            } else if (video->callbacks.request_state_load) {
+                video->callbacks.request_state_load(video->callbacks.context, video->state_slot);
+                video->menu_visible = false;
+                video->swallow_until_release = true;
+            }
+        }
+        break;
+    case 3:
+        if (ok) {
+            video->menu_page = MENU_PAGE_MAIN;
+            video->menu_cursor = 0;
         }
         break;
     default:
@@ -556,7 +711,7 @@ static void menu_step_cheats(PenyuLauncherVideo *video, uint32_t pressed) {
     }
     if ((pressed & PORT_BASE_BUTTON_CIRCLE) != 0u) {
         video->menu_page = MENU_PAGE_MAIN;
-        video->menu_cursor = 2;
+        video->menu_cursor = 3;
         return;
     }
     const bool activate = (pressed & (PORT_BASE_BUTTON_CROSS | PORT_BASE_BUTTON_LEFT |
@@ -566,7 +721,7 @@ static void menu_step_cheats(PenyuLauncherVideo *video, uint32_t pressed) {
     }
     if (video->menu_cursor == 8) {
         video->menu_page = MENU_PAGE_MAIN;
-        video->menu_cursor = 2;
+        video->menu_cursor = 3;
         return;
     }
     if (video->menu_cursor == 0 || video->menu_cursor == 1) {
@@ -687,6 +842,8 @@ static void poll_input(void *context) {
     if (video->menu_visible) {
         if (video->menu_page == MENU_PAGE_MAIN) {
             menu_step_main(video, pressed_raw);
+        } else if (video->menu_page == MENU_PAGE_STATES) {
+            menu_step_states(video, pressed_raw);
         } else {
             menu_step_cheats(video, pressed_raw);
         }
@@ -1000,10 +1157,15 @@ static void present(void *context, bool enabled) {
                           video->host->vram_word_count >= PENYU_VRAM_WIDTH * PENYU_VRAM_BANK_HEIGHT;
     const bool has_frame = enabled && valid_display && has_vram;
 
+    if (video->callbacks.tick_state_frame) {
+        video->callbacks.tick_state_frame(video->callbacks.context);
+    }
+
     int src_w = 320;
     int src_h = 240;
     build_frame_buffer(video, display, has_frame, &src_w, &src_h);
     draw_fps_hud(video, video->frame_buf, src_w, src_h);
+    draw_toast_hud(video, video->frame_buf, src_w, src_h);
     draw_menu_overlay(video, video->frame_buf, src_w, src_h);
 
     bool rendered;
@@ -1144,6 +1306,19 @@ void penyu_launcher_video_set_menu_callbacks(PenyuLauncherVideo *video,
     apply_volume(video);
 }
 
+void penyu_launcher_video_show_toast(PenyuLauncherVideo *video, const char *text, bool is_error) {
+    if (!video || !text || !text[0]) {
+        return;
+    }
+    snprintf(video->toast_text, sizeof video->toast_text, "%s", text);
+    video->toast_error = is_error;
+    video->toast_frames = 150u;
+}
+
+bool penyu_launcher_video_is_english(const PenyuLauncherVideo *video) {
+    return video ? video->english : false;
+}
+
 PenyuLauncherVideo *penyu_launcher_video_open(PenyuHost *host) {
     if (!host) {
         return NULL;
@@ -1159,6 +1334,7 @@ PenyuLauncherVideo *penyu_launcher_video_open(PenyuHost *host) {
     video->volume_percent = 100;
     video->auto_ota = true;
     video->variant = -1;
+    video->state_slot = 1;
 
     video->frame_buf = calloc((size_t)PENYU_VRAM_WIDTH * PENYU_VRAM_BANK_HEIGHT, sizeof(uint32_t));
     video->rgb555_lut = calloc(32768u, sizeof(uint32_t));
