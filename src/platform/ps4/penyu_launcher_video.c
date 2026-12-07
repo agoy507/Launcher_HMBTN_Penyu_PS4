@@ -35,7 +35,7 @@ enum {
     MENU_PAGE_MAIN = 0,
     MENU_PAGE_CHEATS = 1,
     MENU_PAGE_STATES = 2,
-    MAIN_ITEM_COUNT = 8,
+    MAIN_ITEM_COUNT = 9,
     CHEAT_ITEM_COUNT = 9,
     STATE_ITEM_COUNT = 4,
     STATE_SLOT_COUNT = 5,
@@ -435,12 +435,14 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
         } else {
             snprintf(vol_val, sizeof vol_val, "< %d%% >", video->volume_percent);
         }
+        const bool game_en = (video->variant == 0);
         const char *labels[MAIN_ITEM_COUNT] = {
             en ? "SAVE / LOAD STATE" : "SIMPAN / MUAT STATE",
             en ? "SHOW FPS" : "TAMPILKAN FPS",
             "VOLUME",
             en ? "CHEATS" : "CHEAT",
-            en ? "LANGUAGE" : "BAHASA MENU",
+            en ? "MENU LANGUAGE" : "BAHASA MENU",
+            en ? "GAME LANGUAGE" : "BAHASA GAME",
             en ? "AUTO UPDATE" : "AUTO-CEK UPDATE",
             en ? "RESUME GAME" : "LANJUTKAN GAME",
             en ? "QUIT GAME" : "KELUAR GAME",
@@ -451,6 +453,7 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
             vol_val,
             ">",
             en ? "< ENGLISH >" : "< INDONESIA >",
+            game_en ? "< ENGLISH >" : "< INDONESIA >",
             video->auto_ota ? (en ? "< ON >" : "< NYALA >") : (en ? "< OFF >" : "< MATI >"),
             "",
             "",
@@ -517,13 +520,13 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
     } else {
         const uint32_t enabled = video->host->config.enabled_cheats;
         const char *labels[CHEAT_ITEM_COUNT] = {
-            en ? "INFINITE STAMINA" : "STAMINA PENUH",
-            en ? "FREEZE TIME" : "WAKTU BERHENTI",
+            en ? "NO TIREDNESS" : "STAMINA ANTI LELAH",
+            en ? "MAX TOOL EXP (100%)" : "EXP ALAT PENUH (100%)",
             "+50.000 G",
             en ? "+100 LUMBER" : "+100 KAYU",
-            en ? "MAX WATER & TOOLS" : "ALAT & SIRAM PENUH",
-            en ? "+100 FODDER & FEED" : "+100 PAKAN TERNAK",
-            en ? "MAX VILLAGER HEARTS" : "HATI PENDUDUK PENUH",
+            en ? "MAX BACHELORETTE HEARTS" : "HATI BACHELORETTE PENUH",
+            en ? "+100 ANIMAL FEED" : "+100 PAKAN TERNAK",
+            en ? "MAX SPRITE HEARTS" : "HATI KURCACI PENUH",
             en ? "MAX ANIMAL HEARTS" : "HATI HEWAN PENUH",
             en ? "BACK" : "KEMBALI",
         };
@@ -610,16 +613,24 @@ static void menu_step_main(PenyuLauncherVideo *video, uint32_t pressed) {
         save_settings(video);
         break;
     case 5:
+        video->variant = (video->variant == 0) ? 1 : 0;
+        save_settings(video);
+        penyu_launcher_video_show_toast(
+            video,
+            video->english ? "RESTART FOR NEW GAME LANGUAGE" : "BUKA ULANG UNTUK BAHASA BARU",
+            false);
+        break;
+    case 6:
         video->auto_ota = !video->auto_ota;
         save_settings(video);
         break;
-    case 6:
+    case 7:
         if (ok) {
             video->menu_visible = false;
             video->swallow_until_release = true;
         }
         break;
-    case 7:
+    case 8:
         if (ok) {
             save_settings(video);
             if (video->callbacks.request_quit) {

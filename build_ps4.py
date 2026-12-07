@@ -17,7 +17,7 @@ LLVM_BIN = Path(os.environ.get("LLVM_BIN", r"C:\Program Files\LLVM\bin")).resolv
 
 TITLE_ID = "HMBT00003"
 CONTENT_ID = f"UP0000-{TITLE_ID}_00-HMBTNLAUNCHER001"
-VERSION = "01.07"
+VERSION = "01.08"
 TITLE = "Harvest Moon: BTN Launcher"
 TARGET_TRIPLE = "x86_64-pc-freebsd12-elf"
 
