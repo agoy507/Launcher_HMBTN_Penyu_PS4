@@ -34,7 +34,7 @@ typedef enum {
 enum {
     MENU_PAGE_MAIN = 0,
     MENU_PAGE_CHEATS = 1,
-    MAIN_ITEM_COUNT = 8,
+    MAIN_ITEM_COUNT = 7,
     CHEAT_ITEM_COUNT = 9,
 };
 
@@ -177,8 +177,8 @@ static void save_settings(const PenyuLauncherVideo *video) {
     if (!file) {
         return;
     }
-    fprintf(file, "screen=%d\nfps=%d\nvolume=%d\nlang=%d\nota=%d\n",
-            video->screen_mode, video->show_fps ? 1 : 0,
+    fprintf(file, "screen=0\nfps=%d\nvolume=%d\nlang=%d\nota=%d\n",
+            video->show_fps ? 1 : 0,
             video->volume_percent, video->english ? 1 : 0,
             video->auto_ota ? 1 : 0);
     if (video->variant == 0 || video->variant == 1) {
@@ -198,9 +198,7 @@ static void load_settings(PenyuLauncherVideo *video) {
     char line[64];
     while (fgets(line, sizeof line, file)) {
         int val = 0;
-        if (sscanf(line, "screen=%d", &val) == 1 && val >= 0 && val < SCREEN_MODE_COUNT) {
-            video->screen_mode = val;
-        } else if (sscanf(line, "fps=%d", &val) == 1) {
+        if (sscanf(line, "fps=%d", &val) == 1) {
             video->show_fps = (val != 0);
         } else if (sscanf(line, "volume=%d", &val) == 1 && val >= 0 && val <= 100) {
             video->volume_percent = (val / 20) * 20;
@@ -217,6 +215,7 @@ static void load_settings(PenyuLauncherVideo *video) {
         }
     }
     fclose(file);
+    video->screen_mode = SCREEN_WIDE_16_9;
     apply_screen_mode(video);
     apply_volume(video);
 }
@@ -391,12 +390,6 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
 
     const int list_y = by + header_h + 4;
     if (video->menu_page == MENU_PAGE_MAIN) {
-        const char *screen_val = "";
-        switch (video->screen_mode) {
-        case SCREEN_WIDE_16_9:    screen_val = en ? "< WIDE 16:9 >" : "< LEBAR 16:9 >"; break;
-        case SCREEN_STRETCH_16_9: screen_val = en ? "< FULL 16:9 >" : "< PENUH 16:9 >"; break;
-        default:                  screen_val = "< NORMAL 4:3 >"; break;
-        }
         char vol_val[24];
         if (video->volume_percent <= 0) {
             snprintf(vol_val, sizeof vol_val, en ? "< MUTED >" : "< SENYAP >");
@@ -404,7 +397,6 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
             snprintf(vol_val, sizeof vol_val, "< %d%% >", video->volume_percent);
         }
         const char *labels[MAIN_ITEM_COUNT] = {
-            en ? "SCREEN" : "LAYAR",
             en ? "SHOW FPS" : "TAMPILKAN FPS",
             "VOLUME",
             en ? "CHEATS" : "CHEAT",
@@ -414,7 +406,6 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
             en ? "QUIT GAME" : "KELUAR GAME",
         };
         const char *values[MAIN_ITEM_COUNT] = {
-            screen_val,
             video->show_fps ? (en ? "< ON >" : "< NYALA >") : (en ? "< OFF >" : "< MATI >"),
             vol_val,
             ">",
@@ -501,18 +492,12 @@ static void menu_step_main(PenyuLauncherVideo *video, uint32_t pressed) {
         return;
     }
 
-    const int step = delta != 0 ? delta : 1;
     switch (video->menu_cursor) {
     case 0:
-        video->screen_mode = (video->screen_mode + SCREEN_MODE_COUNT + step) % SCREEN_MODE_COUNT;
-        apply_screen_mode(video);
-        save_settings(video);
-        break;
-    case 1:
         video->show_fps = !video->show_fps;
         save_settings(video);
         break;
-    case 2:
+    case 1:
         if (delta < 0) {
             video->volume_percent = video->volume_percent <= 0 ? 100 : video->volume_percent - 20;
         } else {
@@ -521,27 +506,27 @@ static void menu_step_main(PenyuLauncherVideo *video, uint32_t pressed) {
         apply_volume(video);
         save_settings(video);
         break;
-    case 3:
+    case 2:
         if (ok || delta > 0) {
             video->menu_page = MENU_PAGE_CHEATS;
             video->menu_cursor = 0;
         }
         break;
-    case 4:
+    case 3:
         video->english = !video->english;
         save_settings(video);
         break;
-    case 5:
+    case 4:
         video->auto_ota = !video->auto_ota;
         save_settings(video);
         break;
-    case 6:
+    case 5:
         if (ok) {
             video->menu_visible = false;
             video->swallow_until_release = true;
         }
         break;
-    case 7:
+    case 6:
         if (ok) {
             save_settings(video);
             if (video->callbacks.request_quit) {
@@ -571,7 +556,7 @@ static void menu_step_cheats(PenyuLauncherVideo *video, uint32_t pressed) {
     }
     if ((pressed & PORT_BASE_BUTTON_CIRCLE) != 0u) {
         video->menu_page = MENU_PAGE_MAIN;
-        video->menu_cursor = 3;
+        video->menu_cursor = 2;
         return;
     }
     const bool activate = (pressed & (PORT_BASE_BUTTON_CROSS | PORT_BASE_BUTTON_LEFT |
@@ -581,7 +566,7 @@ static void menu_step_cheats(PenyuLauncherVideo *video, uint32_t pressed) {
     }
     if (video->menu_cursor == 8) {
         video->menu_page = MENU_PAGE_MAIN;
-        video->menu_cursor = 3;
+        video->menu_cursor = 2;
         return;
     }
     if (video->menu_cursor == 0 || video->menu_cursor == 1) {
