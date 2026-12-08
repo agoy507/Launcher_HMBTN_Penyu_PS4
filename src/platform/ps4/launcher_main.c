@@ -15,7 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define LAUNCHER_VERSION_TAG "v1.15.0"
+#define LAUNCHER_VERSION_TAG "v1.15.1"
 #define DATA_ROOT "/data/HMBTN_Launcher"
 #define DLL_V2_PATH DATA_ROOT "/hmgame.dll"
 #define PATCH_ID_V2_PATH DATA_ROOT "/patch_id.hmp"
@@ -230,7 +230,7 @@ static void on_ota_progress(void *context, const char *line1, const char *line2,
     (void)context;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.15",
+        "HMBTN DYNAMIC LAUNCHER v1.15.1",
         line1,
         line2,
         "SERVER: sipenyu.attractively.site",
@@ -260,7 +260,7 @@ static void on_patch_progress(void *context, const char *status_line, unsigned p
     const char *patch_label = context ? (const char *)context : DATA_ROOT;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.15",
+        "HMBTN DYNAMIC LAUNCHER v1.15.1",
         status_line,
         patch_label,
         "DISC: " DISC_DIRECTORY,
@@ -437,7 +437,7 @@ __attribute__((visibility("default"))) int hmbtn_core_main(int skip_self_update)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.15",
+            "HMBTN DYNAMIC LAUNCHER v1.15.1",
             "CHECKING GAME FILES...",
             "V2.0: hmgame.dll + patch_id.hmp",
             "V1.X: HarvestMoonBTN.exe",
@@ -502,7 +502,7 @@ __attribute__((visibility("default"))) int hmbtn_core_main(int skip_self_update)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.15",
+            "HMBTN DYNAMIC LAUNCHER v1.15.1",
             "LOADING PE64 MODULE...",
             mode_label,
             layout.from_cache ? "ASSETS: CACHED" : "ASSETS: FRESHLY PATCHED",

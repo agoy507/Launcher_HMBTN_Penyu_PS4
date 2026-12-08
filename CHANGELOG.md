@@ -1,5 +1,9 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.15.1] — Hot-Update Core `hmbtn_core.elf` (+ PKG `v01.15`)
+- **Fused 1-Pass Direct HD Blit (`hd_vram → framebuffer 1280×720`)**: saat gameplay normal tanpa overlay/menu aktif, presentasi `2X HD` dan `3X HD` langsung mengonversi RGB555 dan mem-blit ke framebuffer PS4 dalam 1 pass paralel 6-core tanpa menulis buffer perantara `frame_buf` (menghilangkan ~7.4 MB lalu-lintas memori dan 1 barrier per frame).
+- **Optimasi Rasterizer GP0 + Telemetri Per Fase**: memindahkan culling band-Y sebelum setup poligon (`edge()`), menggabungkan validasi & perekaman Ordering Table (OT) menjadi 1 pass, dan menambah log mikrodetik per fase (`ot=X.Xms/N blit=X.Xms thr=N res=R tex=T`) setiap 5 detik di `launcher.log`.
+
 ## [v1.15.0] — PKG `v01.15` + `hmbtn_core.elf`
 - **Zero-PKG Hot-Update Core (`hmbtn_core.elf`)**: memisahkan `eboot.bin` menjadi bootstrapper permanen (`boot_main.c` + `elf64_core_loader.c` + fallback core bawaan anti-brick) yang memuat engine launcher dinamis `/data/HMBTN_Launcher/hmbtn_core.elf` lewat `mmap(RWX)` + dynamic ELF64 relocation linker. Mulai setelah `v01.15`, semua update launcher dari GitHub cukup unduh `hmbtn_core.elf` (~300 KB) dan **langsung aktif di boot yang sama** tanpa keluar ke XMB, tanpa Package Installer, dan tanpa menghapus ikon. Auto-update game dari server Penyu (`hmgame.dll` + `.hmp`) tetap berjalan utuh.
 - **Verifikasi SHA-256 Asset GitHub Native + Drain VideoOut**: parser `hmbtn_ota.c` kini membaca field `"digest": "sha256:..."` langsung dari GitHub Releases API untuk `hmbtn_core.elf` maupun `.pkg`, dan `close_direct_vout()` menunggu flip terakhir selesai sebelum menutup VideoOut agar transisi bootstrapper → core berlangsung mulus.

@@ -585,11 +585,27 @@ static inline uint32_t interpolate_rgb(Gp0Vertex a, Gp0Vertex b, Gp0Vertex c, fl
 
 static void draw_triangle_band(Gp0BandCtx *ctx, const Gp0Polygon *style, Gp0Vertex a, Gp0Vertex b, Gp0Vertex c)
 {
-    const int x0 = min_int(a.x, min_int(b.x, c.x));
     const int y0 = min_int(a.y, min_int(b.y, c.y));
-    const int x1 = max_int(a.x, max_int(b.x, c.x));
     const int y1 = max_int(a.y, max_int(b.y, c.y));
-    if (x1 - x0 >= PENYU_VRAM_WIDTH || y1 - y0 >= PENYU_VRAM_BANK_HEIGHT)
+    if (y1 - y0 >= PENYU_VRAM_BANK_HEIGHT)
+        return;
+
+    PenyuHost *host = ctx->host;
+    const PenyuDrawEnv draw = ctx->draw;
+    const int top = max_int(y0, draw.top);
+    const int bottom = min_int(y1, min_int(draw.bottom, VRAM_Y_MASK) + 1);
+    if (top >= bottom)
+        return;
+
+    const int s = penyu_gpu_hd_scale(host);
+    if (ctx->hd_band_only && s > 1) {
+        if (bottom * s <= ctx->band_y0 || top * s >= ctx->band_y1)
+            return;
+    }
+
+    const int x0 = min_int(a.x, min_int(b.x, c.x));
+    const int x1 = max_int(a.x, max_int(b.x, c.x));
+    if (x1 - x0 >= PENYU_VRAM_WIDTH)
         return;
     int area = edge(a, b, c.x, c.y);
     if (!area)
@@ -601,21 +617,16 @@ static void draw_triangle_band(Gp0BandCtx *ctx, const Gp0Polygon *style, Gp0Vert
         area = -area;
     }
 
-    PenyuHost *host = ctx->host;
-    const PenyuDrawEnv draw = ctx->draw;
     const int margin = penyu_gpu_wide_margin(host);
     const int wide_width = 320 + margin * 2;
     const bool wide_clip = margin > 0 && draw.left == 0 && draw.right == 319;
     const int clip_left = wide_clip ? -margin : (int)draw.left;
     const int clip_right = wide_clip ? (320 + margin) : (min_int(draw.right, VRAM_X_MASK) + 1);
     const int left = max_int(x0, clip_left);
-    const int top = max_int(y0, draw.top);
     const int right = min_int(x1, clip_right);
-    const int bottom = min_int(y1, min_int(draw.bottom, VRAM_Y_MASK) + 1);
-    if (left >= right || top >= bottom)
+    if (left >= right)
         return;
 
-    const int s = penyu_gpu_hd_scale(host);
     const bool hd_target = (s > 1) && (wide_clip || clip_left < 320);
     const bool need_bary = style->smooth || style->textured;
     const uint8_t tex_filter = host->config.tex_filter;
@@ -1302,6 +1313,7 @@ static void *gp0_worker_main(void *arg)
 
 static void gp0_pool_ensure_init(PenyuHost *host)
 {
+    (void)host;
     Gp0Pool *p = &g_gp0_pool;
     if (p->pool_init_attempted)
         return;
@@ -1345,11 +1357,6 @@ static void gp0_pool_ensure_init(PenyuHost *host)
     if (created > 0) {
         p->thread_count = created + 1;
         p->pool_ready = true;
-        if (host && host->diagnostics) {
-            fprintf(host->diagnostics, "HMBTN gpu: parallel HD rasterizer active (%d threads)\n",
-                    p->thread_count);
-            fflush(host->diagnostics);
-        }
     } else {
         scePthreadCondDestroy(&p->cond_done);
         scePthreadCondDestroy(&p->cond_start);
@@ -1357,6 +1364,22 @@ static void gp0_pool_ensure_init(PenyuHost *host)
     }
 }
 #endif
+
+int penyu_gpu_worker_count(void)
+{
+    return g_gp0_pool.thread_count;
+}
+
+uint64_t penyu_gpu_consume_draw_ot_us(uint32_t *out_calls)
+{
+    extern uint64_t g_gp0_ot_us_accum;
+    extern uint32_t g_gp0_ot_calls_accum;
+    const uint64_t us = g_gp0_ot_us_accum;
+    if (out_calls) *out_calls = g_gp0_ot_calls_accum;
+    g_gp0_ot_us_accum = 0;
+    g_gp0_ot_calls_accum = 0;
+    return us;
+}
 
 void penyu_gpu_shutdown_workers(void)
 {
@@ -1611,6 +1634,9 @@ static void validate_ordering_table(PenyuHost *host, PenyuGuestMemory memory, ui
     }
 }
 
+uint64_t g_gp0_ot_us_accum = 0;
+uint32_t g_gp0_ot_calls_accum = 0;
+
 void w2c_host_gpu_draw_ot(uint64_t context, uint32_t offset)
 {
     offset &= OT_END;
@@ -1618,18 +1644,40 @@ void w2c_host_gpu_draw_ot(uint64_t context, uint32_t offset)
         return;
     PenyuHost *host = (PenyuHost *)(uintptr_t)context;
     const PenyuGuestMemory memory = guest_memory(host);
-    validate_ordering_table(host, memory, offset);
+
+#ifdef HMBTN_PS4
+    const uint64_t t0 = sceKernelGetProcessTime();
+#endif
 
     const int s = penyu_gpu_hd_scale(host);
     if (s <= 1) {
+        validate_ordering_table(host, memory, offset);
         while (offset != OT_END)
             offset = process_node(host, memory, offset, true, false, NULL);
+#ifdef HMBTN_PS4
+        g_gp0_ot_us_accum += sceKernelGetProcessTime() - t0;
+        ++g_gp0_ot_calls_accum;
+#endif
         return;
     }
 
+    /* Single-pass Brent cycle check + command recording (avoids walking the OT twice). */
     size_t rec_len = 0;
-    while (offset != OT_END)
+    uint32_t anchor = offset;
+    unsigned power = 1;
+    unsigned distance = 0;
+    for (unsigned nodes = 0; offset != OT_END; ++nodes) {
+        if (nodes == OT_MAX_NODES)
+            wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
         offset = process_node(host, memory, offset, false, true, &rec_len);
+        if (offset == anchor)
+            wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+        if (++distance == power) {
+            anchor = offset;
+            power *= 2;
+            distance = 0;
+        }
+    }
 
     /* Execute recorded commands in parallel HD batches split at any VRAM-mutating barrier. */
     size_t batch_start = 0;
@@ -1643,6 +1691,11 @@ void w2c_host_gpu_draw_ot(uint64_t context, uint32_t offset)
     }
     if (rec_len > batch_start)
         flush_hd_batch(host, g_gp0_pool.cmds + batch_start, rec_len - batch_start, s);
+
+#ifdef HMBTN_PS4
+    g_gp0_ot_us_accum += sceKernelGetProcessTime() - t0;
+    ++g_gp0_ot_calls_accum;
+#endif
 }
 
 void w2c_host_gpu_command(uint64_t context, uint64_t offset, uint32_t count)
