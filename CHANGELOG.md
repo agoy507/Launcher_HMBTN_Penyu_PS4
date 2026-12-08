@@ -1,5 +1,12 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.16.0] — Full PKG `v01.16` (+ `hmbtn_core.elf`)
+- **Rilis Full PKG Standalone `v01.16` (`APP_VER=01.16`, `builtin=v1.16.0`)**: seluruh peningkatan `v1.15.1–v1.15.5` kini tertanam langsung di dalam `eboot.bin` (siap pakai 100% offline tanpa perlu unduh hot-update setelah install PKG, sekaligus tetap mendukung Zero-PKG Hot-Update untuk rilis berikutnya dan tetap kompatibel 100% bagi pengguna `v01.15` lewat `hmbtn_core.elf`):
+  - **Rasterizer 6-Core Strip-Binned GP0 (9× lebih cepat)** + perbaikan bug 50% core idle double-buffer + 1-pass direct HD blit `1.4–2.2 ms` (outdoor `3X HD` naik dari `12 FPS` menjadi `28–54 FPS`, indoor & Map terkunci `59.94 FPS`).
+  - **Fix Crash Muat State (`CE-34878-0`)**: rebind otomatis `spu->sequence_context` ke alamat `host` aktif + sinkronisasi `hd_vram` instan (save state `slot1..5.hst` lama tetap kompatibel).
+  - **Fix Aspect Ratio Layar 2D/4:3**: gameplay 3D penuh widescreen 16:9, layar 2D (*Map Mineral Town*, judul, FMV) menjaga proporsi asli 4:3 (`960×720` terpusat) dengan blit paralel 6-core 1:1 / Crisp 1.5×.
+  - **Bootstrapper `eboot.bin` Bersih**: menghapus impor mati `libSceAppInstUtil.so` dan `libSceBgft.so` dari `boot_main.c` dan `build_ps4.py`.
+
 ## [v1.15.5] — Fix Aspect Ratio Layar 2D/4:3 (Map, Title, Menu) (`hmbtn_core.elf`)
 - **Bebas Stretch di Layar 2D/4:3**: `choose_dest_rect()` kini hanya memenuhi layar 16:9 penuh pada frame widescreen 3D asli (`426×240` / `852×480` / `1278×720`), dan menjaga rasio asli **4:3 terpusat (`960×720` di `x=160` dengan pillarbox hitam)** untuk layar 2D seperti *Map Mineral Town*, layar judul, dan FMV agar teks/ikon tidak lagi tertarik lebar.
 - **Blit 6-Core Paralel 1:1 & Crisp 1.5× untuk Layar 4:3**: menambahkan fast path 6-core langsung `960×720 → 960×720` (`3X HD`) dan Crisp 1.5× eksak `640×480 → 960×720` (`2X HD`) di `try_direct_hd_vout_present()` maupun `blit_to_vout()`, memangkas waktu blit layar Map dari `15.3 ms` menjadi ~1–2 ms.

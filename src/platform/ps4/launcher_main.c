@@ -15,7 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define LAUNCHER_VERSION_TAG "v1.15.5"
+#define LAUNCHER_VERSION_TAG "v1.16.0"
 #define DATA_ROOT "/data/HMBTN_Launcher"
 #define DLL_V2_PATH DATA_ROOT "/hmgame.dll"
 #define PATCH_ID_V2_PATH DATA_ROOT "/patch_id.hmp"
@@ -437,7 +437,7 @@ __attribute__((visibility("default"))) int hmbtn_core_main(int skip_self_update)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.15.5",
+            "HMBTN DYNAMIC LAUNCHER v1.16.0",
             "CHECKING GAME FILES...",
             "V2.0: hmgame.dll + patch_id.hmp",
             "V1.X: HarvestMoonBTN.exe",
@@ -502,7 +502,7 @@ __attribute__((visibility("default"))) int hmbtn_core_main(int skip_self_update)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.15.5",
+            "HMBTN DYNAMIC LAUNCHER v1.16.0",
             "LOADING PE64 MODULE...",
             mode_label,
             layout.from_cache ? "ASSETS: CACHED" : "ASSETS: FRESHLY PATCHED",

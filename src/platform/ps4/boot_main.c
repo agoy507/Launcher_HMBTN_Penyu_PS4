@@ -7,9 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <math.h>
-#include <orbis/AppInstUtil.h>
 #include <orbis/AudioOut.h>
-#include <orbis/Bgft.h>
 #include <orbis/Http.h>
 #include <orbis/Net.h>
 #include <orbis/Pad.h>
@@ -31,7 +29,7 @@
 /* Built-in fallback core compiled right into eboot.bin (unbrickable safety net). */
 extern int hmbtn_core_main(int skip_self_update);
 
-#define BOOT_BUILTIN_VERSION "v1.15.0"
+#define BOOT_BUILTIN_VERSION "v1.16.0"
 #define BOOT_DATA_ROOT       "/data/HMBTN_Launcher"
 #define BOOT_SETTINGS_PATH   BOOT_DATA_ROOT "/settings.cfg"
 #define BOOT_LOG_PATH        BOOT_DATA_ROOT "/launcher.log"
@@ -108,17 +106,6 @@ static const HostSym k_host_syms[] = {
     SYM_FN(tolower),
     SYM_FN(unlink),
     SYM_FN(vsnprintf),
-
-    /* PS4 libSceAppInstUtil & libSceBgft */
-    SYM_FN(sceAppInstUtilAppPrepareOverwritePkg),
-    SYM_FN(sceAppInstUtilGetPrimaryAppSlot),
-    SYM_FN(sceAppInstUtilInitialize),
-    SYM_FN(sceAppInstUtilTerminate),
-    SYM_FN(sceBgftServiceIntDebugDownloadRegisterPkg),
-    SYM_FN(sceBgftServiceIntDownloadRegisterTaskByStorageEx),
-    SYM_FN(sceBgftServiceIntDownloadStartTask),
-    SYM_FN(sceBgftServiceIntInit),
-    SYM_FN(sceBgftServiceIntTerm),
 
     /* PS4 libSceAudioOut */
     SYM_FN(sceAudioOutClose),
