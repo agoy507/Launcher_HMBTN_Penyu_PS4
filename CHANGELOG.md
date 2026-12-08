@@ -1,5 +1,11 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.13.0] — PKG `v01.13`
+- **Rasterizer GP0 Paralel 4-Core CPU PS4 (`scePthread`)**: membagi daftar Ordering Table (OT) ke 4 horizontal band sejajar yang dipin ke core CPU berbeda (`scePthreadAttrSetaffinity`) dengan fast path opaque bebas cabang, melesatkan FPS **`2X HD`** dan **`3X HD`** drastis di PS4.
+- **Perhalus Karakter & Sprite (`HALUS TEKSTUR: < HALUS TAJAM >`)**: menambahkan filter **Sharp-Bilinear** bebas pembagian (98% kasus opaque) pada poligon 3D/billboard karakter maupun sprite 2D (`draw_rectangle`) yang menjaga bagian tengah texel tetap tajam asli sambil memperhalus tepi transisi antar-piksel (bebas blur, bebas halo hitam, bebas bleed atlas).
+- **Kontrol Terpisah ala DuckStation di Menu `L3 + R3`**: **`RESOLUSI 3D`** (`2X HD` / `3X HD` / `1X ASLI`) dan **`HALUS TEKSTUR`** (`HALUS TAJAM` / `BILINEAR` / `MATI`), tersimpan di `settings.cfg` (`res=` & `tex=`).
+- **Fix Exit Bersih ke XMB**: mengganti `_Exit(0)` mentah dengan `penyu_gpu_shutdown_workers()` + `sceSystemServiceLoadExec("exit", NULL)` untuk mencegah crash `CE-34878-0` saat keluar ke XMB.
+
 ## [v1.12.0] — PKG `v01.12`
 - **True Internal Resolution 2× & 3× HD (ala DuckStation)**: mengganti xBRZ/Bilinear yang mengubah/memburamkan tekstur dengan rasterizer resolusi internal asli di `penyu_host_gp0.c` (`hd_vram`, stepper inkremental cepat):
   - **`< HD 2X (480P) >` (default)**: render 3D internal `852×480` dengan tekstur 100% asli tajam + upscale **Crisp 1.5×** (`[A, avg(A,B), B]`, bebas blur) ke `1280×720` + de-dither.

@@ -37,19 +37,22 @@ enum {
     MENU_PAGE_CHEATS = 1,
     MENU_PAGE_STATES = 2,
     MAIN_IDX_STATES = 0,
-    MAIN_IDX_FILTER = 1,
-    MAIN_IDX_FPS = 2,
-    MAIN_IDX_VOLUME = 3,
-    MAIN_IDX_CHEATS = 4,
-    MAIN_IDX_MENU_LANG = 5,
-    MAIN_IDX_GAME_LANG = 6,
-    MAIN_IDX_AUTO_OTA = 7,
-    MAIN_IDX_RESUME = 8,
-    MAIN_IDX_QUIT = 9,
-    MAIN_ITEM_COUNT = 10,
+    MAIN_IDX_RES = 1,
+    MAIN_IDX_TEX = 2,
+    MAIN_IDX_FPS = 3,
+    MAIN_IDX_VOLUME = 4,
+    MAIN_IDX_CHEATS = 5,
+    MAIN_IDX_MENU_LANG = 6,
+    MAIN_IDX_GAME_LANG = 7,
+    MAIN_IDX_AUTO_OTA = 8,
+    MAIN_IDX_RESUME = 9,
+    MAIN_IDX_QUIT = 10,
+    MAIN_ITEM_COUNT = 11,
     CHEAT_ITEM_COUNT = 9,
     STATE_ITEM_COUNT = 4,
     STATE_SLOT_COUNT = 5,
+    RES_MODE_COUNT = 3, /* 0=2X HD, 1=3X HD, 2=1X ASLI */
+    TEX_MODE_COUNT = 3, /* 0=HALUS TAJAM, 1=BILINEAR, 2=MATI */
 };
 
 struct PenyuLauncherVideo {
@@ -113,7 +116,8 @@ struct PenyuLauncherVideo {
     int menu_page;
     int menu_cursor;
     int screen_mode;
-    int filter_mode;
+    int res_mode;
+    int tex_mode;
     bool show_fps;
     int volume_percent;
     bool english;
@@ -186,33 +190,51 @@ static void apply_filter_mode(PenyuLauncherVideo *video) {
     if (!video) {
         return;
     }
-    if (video->filter_mode < 0 || video->filter_mode >= HMBTN_FILTER_COUNT) {
-        video->filter_mode = HMBTN_FILTER_HD2X;
+    if (video->res_mode < 0 || video->res_mode >= RES_MODE_COUNT) {
+        video->res_mode = 0;
+    }
+    if (video->tex_mode < 0 || video->tex_mode >= TEX_MODE_COUNT) {
+        video->tex_mode = 0;
     }
     if (video->host) {
         const uint8_t prev_scale = video->host->config.hd_scale;
-        uint8_t next_scale = 1u;
-        if (video->filter_mode == HMBTN_FILTER_HD2X) {
-            next_scale = 2u;
-        } else if (video->filter_mode == HMBTN_FILTER_HD3X) {
+        uint8_t next_scale = 2u;
+        if (video->res_mode == 1) {
             next_scale = 3u;
+        } else if (video->res_mode == 2) {
+            next_scale = 1u;
+        }
+        uint8_t next_tex = 1u; /* 0=off, 1=sharp-smooth, 2=bilinear */
+        if (video->tex_mode == 1) {
+            next_tex = 2u;
+        } else if (video->tex_mode == 2) {
+            next_tex = 0u;
         }
         video->host->config.hd_scale = next_scale;
-        video->host->config.bilinear_3d = false;
-        video->host->config.disable_dither = (video->filter_mode != HMBTN_FILTER_NEAREST);
+        video->host->config.tex_filter = next_tex;
+        video->host->config.bilinear_3d = (next_tex == 2u);
+        video->host->config.disable_dither = (next_scale > 1u || next_tex > 0u);
         if (next_scale > 1u && next_scale != prev_scale) {
             penyu_gpu_sync_hd_from_wide(video->host);
         }
     }
 }
 
-static const char *filter_mode_label(int mode, bool english) {
+static const char *res_mode_label(int mode, bool english) {
     switch (mode) {
-    case HMBTN_FILTER_HD2X:    return "< HD 2X (480P) >";
-    case HMBTN_FILTER_HD3X:    return "< HD 3X (720P) >";
-    case HMBTN_FILTER_SHARP1X: return "< SHARP 1X >";
-    case HMBTN_FILTER_NEAREST: return english ? "< NATIVE PS1 >" : "< ASLI (PS1) >";
-    default:                   return "< HD 2X (480P) >";
+    case 0:  return "< 2X HD (480P) >";
+    case 1:  return "< 3X HD (720P) >";
+    case 2:  return english ? "< 1X NATIVE >" : "< 1X ASLI >";
+    default: return "< 2X HD (480P) >";
+    }
+}
+
+static const char *tex_mode_label(int mode, bool english) {
+    switch (mode) {
+    case 0:  return english ? "< SHARP SMOOTH >" : "< HALUS TAJAM >";
+    case 1:  return "< BILINEAR >";
+    case 2:  return english ? "< OFF (CRISP) >" : "< MATI (ASLI) >";
+    default: return english ? "< SHARP SMOOTH >" : "< HALUS TAJAM >";
     }
 }
 
@@ -236,8 +258,8 @@ static void save_settings(const PenyuLauncherVideo *video) {
     if (!file) {
         return;
     }
-    fprintf(file, "screen=0\nfilter=%d\nfps=%d\nvolume=%d\nlang=%d\nota=%d\n",
-            video->filter_mode,
+    fprintf(file, "screen=0\nres=%d\ntex=%d\nfps=%d\nvolume=%d\nlang=%d\nota=%d\n",
+            video->res_mode, video->tex_mode,
             video->show_fps ? 1 : 0,
             video->volume_percent, video->english ? 1 : 0,
             video->auto_ota ? 1 : 0);
@@ -258,8 +280,10 @@ static void load_settings(PenyuLauncherVideo *video) {
     char line[64];
     while (fgets(line, sizeof line, file)) {
         int val = 0;
-        if (sscanf(line, "filter=%d", &val) == 1 && val >= 0 && val < HMBTN_FILTER_COUNT) {
-            video->filter_mode = val;
+        if (sscanf(line, "res=%d", &val) == 1 && val >= 0 && val < RES_MODE_COUNT) {
+            video->res_mode = val;
+        } else if (sscanf(line, "tex=%d", &val) == 1 && val >= 0 && val < TEX_MODE_COUNT) {
+            video->tex_mode = val;
         } else if (sscanf(line, "fps=%d", &val) == 1) {
             video->show_fps = (val != 0);
         } else if (sscanf(line, "volume=%d", &val) == 1 && val >= 0 && val <= 100) {
@@ -471,8 +495,8 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
     const int item_count = (video->menu_page == MENU_PAGE_MAIN)
         ? MAIN_ITEM_COUNT
         : ((video->menu_page == MENU_PAGE_CHEATS) ? CHEAT_ITEM_COUNT : STATE_ITEM_COUNT);
-    const int box_w = bw >= 320 ? 286 : (bw - 16);
-    const int row_h = 15;
+    const int box_w = bw >= 320 ? 292 : (bw - 16);
+    const int row_h = (video->menu_page == MENU_PAGE_MAIN) ? 14 : 15;
     const int header_h = 20;
     const int footer_h = 16;
     const int extra_h = (video->menu_page == MENU_PAGE_STATES) ? 16 : 0;
@@ -503,7 +527,8 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
         const bool game_en = (video->variant == 0);
         const char *labels[MAIN_ITEM_COUNT] = {
             en ? "SAVE / LOAD STATE" : "SIMPAN / MUAT STATE",
-            en ? "IMAGE FILTER" : "FILTER GAMBAR",
+            en ? "3D RESOLUTION" : "RESOLUSI 3D",
+            en ? "SMOOTH TEXTURE" : "HALUS TEKSTUR",
             en ? "SHOW FPS" : "TAMPILKAN FPS",
             "VOLUME",
             en ? "CHEATS" : "CHEAT",
@@ -515,7 +540,8 @@ static void draw_menu_overlay(const PenyuLauncherVideo *video, uint32_t *buf, in
         };
         const char *values[MAIN_ITEM_COUNT] = {
             ">",
-            filter_mode_label(video->filter_mode, en),
+            res_mode_label(video->res_mode, en),
+            tex_mode_label(video->tex_mode, en),
             video->show_fps ? (en ? "< ON >" : "< NYALA >") : (en ? "< OFF >" : "< MATI >"),
             vol_val,
             ">",
@@ -656,9 +682,16 @@ static void menu_step_main(PenyuLauncherVideo *video, uint32_t pressed) {
             video->menu_cursor = 0;
         }
         break;
-    case MAIN_IDX_FILTER: {
+    case MAIN_IDX_RES: {
         const int step = delta < 0 ? -1 : 1;
-        video->filter_mode = (video->filter_mode + HMBTN_FILTER_COUNT + step) % HMBTN_FILTER_COUNT;
+        video->res_mode = (video->res_mode + RES_MODE_COUNT + step) % RES_MODE_COUNT;
+        apply_filter_mode(video);
+        save_settings(video);
+        break;
+    }
+    case MAIN_IDX_TEX: {
+        const int step = delta < 0 ? -1 : 1;
+        video->tex_mode = (video->tex_mode + TEX_MODE_COUNT + step) % TEX_MODE_COUNT;
         apply_filter_mode(video);
         save_settings(video);
         break;
@@ -710,6 +743,7 @@ static void menu_step_main(PenyuLauncherVideo *video, uint32_t pressed) {
             if (video->callbacks.request_quit) {
                 video->callbacks.request_quit(video->callbacks.context);
             }
+            sceSystemServiceLoadExec("exit", NULL);
             _Exit(0);
         }
         break;
@@ -1252,8 +1286,8 @@ static bool blit_to_vout(PenyuLauncherVideo *video, int src_w, int src_h) {
                 memcpy(fb + (size_t)(dest.y + dy) * vout_width + dest.x, row_buf, row_bytes);
             }
             blitted = true;
-        } else if (video->filter_mode == HMBTN_FILTER_SHARP1X && src_h == 240 && dest.h == 720) {
-            /* Sharp 1x: crisp pixel centers with subtle 25% edge transition on 3x3 blocks (zero blur). */
+        } else if (video->tex_mode != 2 && src_h == 240 && dest.h == 720) {
+            /* 1x with smooth texture enabled: crisp pixel centers + gentle 25% edge transition. */
             uint32_t *cur = video->row_buf;
             uint32_t *prv = video->row_buf_b;
             uint32_t *out = video->row_buf_mid;
@@ -1550,9 +1584,9 @@ static void close_direct_vout(PenyuLauncherVideo *video) {
 static void log_display(const PenyuLauncherVideo *video) {
     FILE *log = diagnostics(video);
     if (video->vout_active) {
-        fprintf(log, "HMBTN PS4 display %dx%d via direct VideoOut (triple-buffer wide=%u filter=%d)\n",
+        fprintf(log, "HMBTN PS4 display %dx%d via direct VideoOut (triple-buffer wide=%u res=%d tex=%d)\n",
                 vout_width, vout_height, (unsigned int)video->host->config.widescreen_margin,
-                video->filter_mode);
+                video->res_mode, video->tex_mode);
         fflush(log);
         return;
     }
@@ -1612,7 +1646,8 @@ PenyuLauncherVideo *penyu_launcher_video_open(PenyuHost *host) {
     video->vout_handle = -1;
     video->pad_handle = -1;
     video->screen_mode = SCREEN_WIDE_16_9;
-    video->filter_mode = HMBTN_FILTER_HD2X;
+    video->res_mode = 0; /* 2X HD (480P) default */
+    video->tex_mode = 0; /* HALUS TAJAM (Sharp-Bilinear) default */
     video->ui_scale = 1;
     video->volume_percent = 100;
     video->auto_ota = true;

@@ -8,13 +8,14 @@
 #include "port_base/penyu_memory_card.h"
 
 #include <errno.h>
+#include <orbis/SystemService.h>
 #include <orbis/libkernel.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
-#define LAUNCHER_VERSION_TAG "v1.12.0"
+#define LAUNCHER_VERSION_TAG "v1.13.0"
 #define DATA_ROOT "/data/HMBTN_Launcher"
 #define DLL_V2_PATH DATA_ROOT "/hmgame.dll"
 #define PATCH_ID_V2_PATH DATA_ROOT "/patch_id.hmp"
@@ -61,6 +62,7 @@ static void on_menu_volume(void *context, int percent)
 
 static void cleanup_all(void)
 {
+    penyu_gpu_shutdown_workers();
     pe64_unload(&launcher.pe);
     penyu_sound_assets_destroy(&launcher.sound);
     penyu_ps4_audio_close(&launcher.audio);
@@ -85,6 +87,7 @@ static void on_menu_quit(void *context)
     (void)context;
     report("HMBTN Launcher: user requested quit from menu");
     cleanup_all();
+    sceSystemServiceLoadExec("exit", NULL);
     _Exit(0);
 }
 
@@ -227,7 +230,7 @@ static void on_ota_progress(void *context, const char *line1, const char *line2,
     (void)context;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.12",
+        "HMBTN DYNAMIC LAUNCHER v1.13",
         line1,
         line2,
         "SERVER: sipenyu.attractively.site",
@@ -257,7 +260,7 @@ static void on_patch_progress(void *context, const char *status_line, unsigned p
     const char *patch_label = context ? (const char *)context : DATA_ROOT;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.12",
+        "HMBTN DYNAMIC LAUNCHER v1.13",
         status_line,
         patch_label,
         "DISC: " DISC_DIRECTORY,
@@ -281,7 +284,8 @@ static bool init_base_services(bool persistent_state)
     host->hd_vram = calloc(PENYU_HD_VRAM_WORDS, sizeof *host->hd_vram);
     if (host->hd_vram) {
         host->hd_vram_word_count = PENYU_HD_VRAM_WORDS;
-        host->config.hd_scale = 2; /* Default: True 2x HD Internal Resolution (852x480) */
+        host->config.hd_scale = 2;   /* Default: True 2x HD Internal Resolution (852x480) */
+        host->config.tex_filter = 1; /* Default: Sharp-Bilinear anti-alias on 3D & 2D sprites */
     }
     host->draw.right = PENYU_VRAM_WIDTH - 1;
     host->draw.bottom = PENYU_VRAM_BANK_HEIGHT - 1;
@@ -395,7 +399,8 @@ int main(void)
                             100);
                         sceKernelUsleep(1800000u);
                         cleanup_all();
-                        _Exit(0);
+                        sceSystemServiceLoadExec("exit", NULL);
+                        return 0;
                     } else if (ures == HMBTN_SELFUPDATE_SAVED_TO_DATA_PKG) {
                         const int cont = penyu_launcher_video_wait_prompt(
                             launcher.video,
@@ -406,7 +411,8 @@ int main(void)
                             "[X] LANJUT MAIN    [O] KELUAR KE XMB");
                         if (!cont) {
                             cleanup_all();
-                            _Exit(0);
+                            sceSystemServiceLoadExec("exit", NULL);
+                            return 0;
                         }
                     } else if (ures == HMBTN_SELFUPDATE_FAILED) {
                         penyu_launcher_video_wait_prompt(
@@ -430,7 +436,7 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.12",
+            "HMBTN DYNAMIC LAUNCHER v1.13",
             "CHECKING GAME FILES...",
             "V2.0: hmgame.dll + patch_id.hmp",
             "V1.X: HarvestMoonBTN.exe",
@@ -495,7 +501,7 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.12",
+            "HMBTN DYNAMIC LAUNCHER v1.13",
             "LOADING PE64 MODULE...",
             mode_label,
             layout.from_cache ? "ASSETS: CACHED" : "ASSETS: FRESHLY PATCHED",

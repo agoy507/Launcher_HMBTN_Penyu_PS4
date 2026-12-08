@@ -86,7 +86,8 @@ typedef struct {
     bool music_muted;
     bool bilinear_3d;
     bool disable_dither;
-    uint8_t hd_scale; /* 1=native, 2=2x HD (852x480), 3=3x HD (1278x720) */
+    uint8_t hd_scale;   /* 1=native, 2=2x HD (852x480), 3=3x HD (1278x720) */
+    uint8_t tex_filter; /* 0=off/nearest, 1=sharp-smooth, 2=bilinear */
 } PenyuHostConfig;
 
 struct PenyuGameIdBootImage;
@@ -121,6 +122,7 @@ typedef struct {
 } PenyuHost;
 
 void penyu_gpu_sync_hd_from_wide(PenyuHost *host);
+void penyu_gpu_shutdown_workers(void);
 
 uint64_t w2c_host_cd_search(uint64_t context, uint32_t path_offset, uint64_t lba_offset, uint32_t size_offset);
 void w2c_host_cd_read(uint64_t context, uint32_t lba, uint32_t count, uint64_t destination, uint32_t mode);
