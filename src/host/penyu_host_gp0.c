@@ -12,6 +12,7 @@ enum {
     OT_END = 0xffffff,
     OT_MAX_NODES = 200000,
     GP0_MAX_WORKERS = 6,
+    GP0_MAX_STRIPS = 24,
 };
 
 typedef struct {
@@ -59,6 +60,31 @@ static inline int min_int(int first, int second)
 static inline int max_int(int first, int second)
 {
     return first > second ? first : second;
+}
+
+static inline int abs_int(int value)
+{
+    return value < 0 ? -value : value;
+}
+
+static inline bool clip_edge_span(int val, int step, int *d_min, int *d_max)
+{
+    if (step == 0)
+        return val >= 0;
+    if (step > 0) {
+        if (val < 0) {
+            const int need = (-val + step - 1) / step;
+            if (need > *d_min)
+                *d_min = need;
+        }
+    } else {
+        if (val < 0)
+            return false;
+        const int allow = val / (-step);
+        if (allow < *d_max)
+            *d_max = allow;
+    }
+    return *d_min <= *d_max;
 }
 
 static inline unsigned wrap_uv(int coordinate, unsigned mask, unsigned offset)
@@ -370,6 +396,25 @@ static void draw_rectangle_band(Gp0BandCtx *ctx, const uint8_t *bytes, uint32_t 
     uint16_t *vram = penyu_gpu_require_vram(host);
     const uint16_t *palette = vram + texture.clut_y * PENYU_VRAM_WIDTH;
     const bool write_1x = !ctx->hd_band_only || offscreen_only;
+
+    /* Fast path for solid opaque untextured HD rectangles (e.g. screen clears / solid bars). */
+    if (!textured && !semi_transparent && !ctx->skip_masked && !write_1x && (s > 1) && !offscreen_only) {
+        const int col_l = max_int(left, -margin);
+        const int col_r = min_int(right, 320 + margin);
+        const int hy0 = max_int(top * s, band_y0);
+        const int hy1 = min_int(bottom * s, band_y1);
+        if (col_l < col_r && hy0 < hy1) {
+            const int hx0 = (col_l + margin) * s;
+            const int hx1 = (col_r + margin) * s;
+            const uint16_t out_pixel = solid | force;
+            for (int hy = hy0; hy < hy1; ++hy) {
+                uint16_t *hl = host->hd_vram + (size_t)hy * (size_t)hd_width;
+                for (int hx = hx0; hx < hx1; ++hx)
+                    hl[hx] = out_pixel;
+            }
+        }
+        return;
+    }
 
     for (int row = top; row < bottom; ++row) {
         uint16_t *line = write_1x ? (vram + (size_t)row * PENYU_VRAM_WIDTH) : NULL;
@@ -898,6 +943,33 @@ static void draw_triangle_band(Gp0BandCtx *ctx, const Gp0Polygon *style, Gp0Vert
     }
 }
 
+static inline bool gp0_is_sprite_quad(const Gp0Vertex vertices[4])
+{
+    const int qx0 = min_int(min_int(vertices[0].x, vertices[1].x), min_int(vertices[2].x, vertices[3].x));
+    const int qx1 = max_int(max_int(vertices[0].x, vertices[1].x), max_int(vertices[2].x, vertices[3].x));
+    const int qy0 = min_int(min_int(vertices[0].y, vertices[1].y), min_int(vertices[2].y, vertices[3].y));
+    const int qy1 = max_int(max_int(vertices[0].y, vertices[1].y), max_int(vertices[2].y, vertices[3].y));
+    const int qu0 = min_int(min_int(vertices[0].u, vertices[1].u), min_int(vertices[2].u, vertices[3].u));
+    const int qu1 = max_int(max_int(vertices[0].u, vertices[1].u), max_int(vertices[2].u, vertices[3].u));
+    const int qv0 = min_int(min_int(vertices[0].v, vertices[1].v), min_int(vertices[2].v, vertices[3].v));
+    const int qv1 = max_int(max_int(vertices[0].v, vertices[1].v), max_int(vertices[2].v, vertices[3].v));
+    const int dw = qx1 - qx0;
+    const int dh = qy1 - qy0;
+    if (dw < 4 || dh < 4 || dw > 84 || dh > 96 || (qu1 - qu0) > 64 || (qv1 - qv0) > 64)
+        return false;
+    /* Characters, villagers, animals, and floating sprites are upright camera-facing billboards.
+       Isometric 3D ground tiles, walls, roofs, and fences are angled/skewed, so keep them fast nearest. */
+    const bool aligned_01 = (abs_int(vertices[0].y - vertices[1].y) <= 2 &&
+                             abs_int(vertices[2].y - vertices[3].y) <= 2 &&
+                             abs_int(vertices[0].x - vertices[2].x) <= 2 &&
+                             abs_int(vertices[1].x - vertices[3].x) <= 2);
+    const bool aligned_02 = (abs_int(vertices[0].x - vertices[1].x) <= 2 &&
+                             abs_int(vertices[2].x - vertices[3].x) <= 2 &&
+                             abs_int(vertices[0].y - vertices[2].y) <= 2 &&
+                             abs_int(vertices[1].y - vertices[3].y) <= 2);
+    return aligned_01 || aligned_02;
+}
+
 static void draw_polygon_band(Gp0BandCtx *ctx, const uint8_t *bytes, uint32_t command)
 {
     const unsigned op = command >> 24;
@@ -932,19 +1004,8 @@ static void draw_polygon_band(Gp0BandCtx *ctx, const uint8_t *bytes, uint32_t co
     }
     style.blend_mode = page >> 5 & 3;
     style.dither = style.smooth && (ctx->draw.texture_page & 0x200) != 0;
-    if (count == 4 && style.textured) {
-        int qx0 = min_int(min_int(vertices[0].x, vertices[1].x), min_int(vertices[2].x, vertices[3].x));
-        int qx1 = max_int(max_int(vertices[0].x, vertices[1].x), max_int(vertices[2].x, vertices[3].x));
-        int qy0 = min_int(min_int(vertices[0].y, vertices[1].y), min_int(vertices[2].y, vertices[3].y));
-        int qy1 = max_int(max_int(vertices[0].y, vertices[1].y), max_int(vertices[2].y, vertices[3].y));
-        int qu0 = min_int(min_int(vertices[0].u, vertices[1].u), min_int(vertices[2].u, vertices[3].u));
-        int qu1 = max_int(max_int(vertices[0].u, vertices[1].u), max_int(vertices[2].u, vertices[3].u));
-        int qv0 = min_int(min_int(vertices[0].v, vertices[1].v), min_int(vertices[2].v, vertices[3].v));
-        int qv1 = max_int(max_int(vertices[0].v, vertices[1].v), max_int(vertices[2].v, vertices[3].v));
-        /* Character, villager, animal, and crop billboard quads are compact sprites (<=68x88 px). */
-        style.is_sprite_quad = ((qx1 - qx0) <= 68 && (qy1 - qy0) <= 88 &&
-                                (qu1 - qu0) <= 64 && (qv1 - qv0) <= 64);
-    }
+    if (count == 4 && style.textured)
+        style.is_sprite_quad = gp0_is_sprite_quad(vertices);
     draw_triangle_band(ctx, &style, vertices[0], vertices[1], vertices[2]);
     if (count == 4)
         draw_triangle_band(ctx, &style, vertices[1], vertices[2], vertices[3]);
@@ -1189,8 +1250,63 @@ static void execute_barrier_cmd(PenyuHost *host, const Gp0RecordedCmd *cmd)
 }
 
 /* ============================================================================
- *  4-Core Band-Parallel GP0 Worker Pool (PS4 scePthread pinned to cores 1..3)
+ *  Pre-parsed Strip-Binned 6-Core Dynamic Work-Stealing GP0 Rasterizer
  * ============================================================================ */
+
+enum {
+    GP0_F_TEXTURED    = 1u << 0,
+    GP0_F_SMOOTH      = 1u << 1,
+    GP0_F_RAW         = 1u << 2,
+    GP0_F_SEMI        = 1u << 3,
+    GP0_F_FILTER_TEX  = 1u << 4,
+    GP0_F_DITHER      = 1u << 5,
+    GP0_F_FAST_OPAQUE = 1u << 6,
+    GP0_F_MOD_CLUT4   = 1u << 7,
+};
+
+typedef enum {
+    GP0_OP_TRI = 0,
+    GP0_OP_RECT = 1,
+    GP0_OP_LINE = 2,
+} Gp0OpKind;
+
+typedef struct {
+    Gp0OpKind kind;
+    int h_top;     /* inclusive HD Y */
+    int h_bottom;  /* exclusive HD Y */
+
+    /* Snapshot for GP0_OP_RECT / GP0_OP_LINE (and mask bits for general GP0_OP_TRI) */
+    Gp0RecordedCmd raw_cmd;
+    PenyuDrawEnv draw;
+    bool force_mask;
+    bool skip_masked;
+
+    /* Precomputed HD triangle setup (computed once per triangle on main thread) */
+    int h_left;
+    int h_right;
+    int ha_x, ha_y, hb_x, hb_y, hc_x, hc_y;
+    int h_bias_a, h_bias_b, h_bias_c;
+    int h_step_ea, h_step_eb, h_step_ec;
+    int h_step_ea_y, h_step_eb_y, h_step_ec_y;
+    float h_inv_area;
+    int32_t du_fp, dv_fp;
+    int32_t dr_fp, dg_fp, db_fp;
+    float a_u, b_u, c_u;
+    float a_v, b_v, c_v;
+    float a_r, a_g, a_b;
+    float b_r, b_g, b_b;
+    float c_r, c_g, c_b;
+    int u_min, u_max, v_min, v_max;
+    int flat_r, flat_g, flat_b;
+    uint16_t flat_rgb555;
+    Gp0Texture tex;
+    unsigned blend_mode;
+    unsigned t_mask_x, t_off_x, t_mask_y, t_off_y;
+    uint8_t flags;
+    uint8_t tex_mode;
+    uint16_t mod_clut[16];
+    uint16_t mod_clut_mask; /* bit i = 1 iff raw 4-bit CLUT entry i != 0 */
+} Gp0PreparedOp;
 
 typedef enum {
     GP0_JOB_BAND = 0,
@@ -1201,17 +1317,23 @@ typedef struct {
     Gp0RecordedCmd *cmds;
     size_t cmd_cap;
 
+    /* Pre-parsed HD ops and per-strip CSR bin lists (reused across frames, zero steady-state alloc) */
+    Gp0PreparedOp *ops;
+    size_t ops_cap;
+    size_t ops_len;
+    uint32_t *strip_items;
+    size_t strip_items_cap;
+    uint32_t strip_offsets[GP0_MAX_STRIPS + 1];
+    int strip_y0[GP0_MAX_STRIPS];
+    int strip_y1[GP0_MAX_STRIPS];
+    int num_strips;
+    int next_strip;
+
     Gp0JobKind job_kind;
 
-    /* Current parallel GP0 band batch descriptor */
+    /* Current parallel GP0 batch host & scale */
     PenyuHost *job_host;
-    const Gp0RecordedCmd *job_cmds;
-    size_t job_count;
-    PenyuDrawEnv job_init_draw;
-    bool job_init_force_mask;
-    bool job_init_skip_masked;
-    int job_min_hy;
-    int job_max_hy;
+    int job_hd_scale;
     int thread_count;
 
     /* Generic parallel row-slice job descriptor (used by 720p convert/blit) */
@@ -1219,11 +1341,6 @@ typedef struct {
     void *row_ctx;
     int row_total;
     int row_granularity;
-
-    /* Band 0 final draw state (copied back to host after batch finishes) */
-    PenyuDrawEnv out_draw;
-    bool out_force_mask;
-    bool out_skip_masked;
 
 #ifdef HMBTN_GP0_USE_ORBIS_THREADS
     OrbisPthread workers[GP0_MAX_WORKERS - 1];
@@ -1240,6 +1357,727 @@ typedef struct {
 } Gp0Pool;
 
 static Gp0Pool g_gp0_pool = { .thread_count = 1 };
+static uint32_t g_gp0_tris_accum = 0;
+static uint32_t g_gp0_filt_tris_accum = 0;
+
+/* Fast 4-bit CLUT pre-modulated filtered sampler for character billboards with constant scanline V. */
+static inline bool sample_clut4_filtered_const_v(const uint16_t *line0, const uint16_t *line1,
+                                                 const uint16_t mod_clut[16], uint16_t clut_mask,
+                                                 unsigned tex_x, int32_t u_fp, int u_min, int u_max,
+                                                 uint32_t fv, uint8_t mode, uint16_t *out_color)
+{
+    const int32_t u_lo = u_min << 16;
+    const int32_t u_hi = u_max << 16;
+    int32_t uc = u_fp - 32768;
+    if (uc < u_lo) uc = u_lo; else if (uc > u_hi) uc = u_hi;
+
+    int u0 = uc >> 16;
+    uint32_t fu = (uint32_t)((uc >> 8) & 255);
+    if (mode == 1u)
+        fu = (fu <= 64u) ? 0u : ((fu >= 192u) ? 256u : ((fu - 64u) << 1u));
+    if (fu == 256u) {
+        if (u0 < u_max) ++u0;
+        fu = 0u;
+    }
+
+    const unsigned ux0 = (tex_x + ((unsigned)u0 >> 2u)) & VRAM_X_MASK;
+    const unsigned sh0 = ((unsigned)u0 & 3u) << 2u;
+    const unsigned n00 = (line0[ux0] >> sh0) & 15u;
+    const bool o00 = ((clut_mask >> n00) & 1u) != 0u;
+
+    if ((fu | fv) == 0u) {
+        if (!o00)
+            return false;
+        *out_color = mod_clut[n00];
+        return true;
+    }
+
+    if (fv == 0u) {
+        const int u1 = (u0 < u_max) ? (u0 + 1) : u0;
+        const unsigned ux1 = (tex_x + ((unsigned)u1 >> 2u)) & VRAM_X_MASK;
+        const unsigned n10 = (line0[ux1] >> (((unsigned)u1 & 3u) << 2u)) & 15u;
+        const bool o10 = ((clut_mask >> n10) & 1u) != 0u;
+        if (n00 == n10) {
+            if (!o00) return false;
+            *out_color = mod_clut[n00];
+            return true;
+        }
+        if (o00 && o10) {
+            const uint16_t t0 = mod_clut[n00];
+            const uint16_t t1 = mod_clut[n10];
+            if (t0 == t1) { *out_color = t0; return true; }
+            const uint32_t inv = 256u - fu;
+            const uint32_t r = ((t0 & 31u) * inv + (t1 & 31u) * fu + 128u) >> 8u;
+            const uint32_t g = (((t0 >> 5u) & 31u) * inv + ((t1 >> 5u) & 31u) * fu + 128u) >> 8u;
+            const uint32_t b = (((t0 >> 10u) & 31u) * inv + ((t1 >> 10u) & 31u) * fu + 128u) >> 8u;
+            uint16_t out = (uint16_t)(r | (g << 5u) | (b << 10u));
+            if (((t0 & VRAM_MASK_BIT) ? inv : 0u) + ((t1 & VRAM_MASK_BIT) ? fu : 0u) >= 128u)
+                out |= VRAM_MASK_BIT;
+            *out_color = out;
+            return true;
+        }
+        if (o00 && fu < 128u) { *out_color = mod_clut[n00]; return true; }
+        if (o10 && fu >= 128u) { *out_color = mod_clut[n10]; return true; }
+        return false;
+    }
+
+    const unsigned n01 = (line1[ux0] >> sh0) & 15u;
+    const bool o01 = ((clut_mask >> n01) & 1u) != 0u;
+    if (fu == 0u) {
+        if (n00 == n01) {
+            if (!o00) return false;
+            *out_color = mod_clut[n00];
+            return true;
+        }
+        if (o00 && o01) {
+            const uint16_t t0 = mod_clut[n00];
+            const uint16_t t1 = mod_clut[n01];
+            if (t0 == t1) { *out_color = t0; return true; }
+            const uint32_t inv = 256u - fv;
+            const uint32_t r = ((t0 & 31u) * inv + (t1 & 31u) * fv + 128u) >> 8u;
+            const uint32_t g = (((t0 >> 5u) & 31u) * inv + ((t1 >> 5u) & 31u) * fv + 128u) >> 8u;
+            const uint32_t b = (((t0 >> 10u) & 31u) * inv + ((t1 >> 10u) & 31u) * fv + 128u) >> 8u;
+            uint16_t out = (uint16_t)(r | (g << 5u) | (b << 10u));
+            if (((t0 & VRAM_MASK_BIT) ? inv : 0u) + ((t1 & VRAM_MASK_BIT) ? fv : 0u) >= 128u)
+                out |= VRAM_MASK_BIT;
+            *out_color = out;
+            return true;
+        }
+        if (o00 && fv < 128u) { *out_color = mod_clut[n00]; return true; }
+        if (o01 && fv >= 128u) { *out_color = mod_clut[n01]; return true; }
+        return false;
+    }
+
+    const int u1 = (u0 < u_max) ? (u0 + 1) : u0;
+    const unsigned ux1 = (tex_x + ((unsigned)u1 >> 2u)) & VRAM_X_MASK;
+    const unsigned sh1 = ((unsigned)u1 & 3u) << 2u;
+    const unsigned n10 = (line0[ux1] >> sh1) & 15u;
+    const unsigned n11 = (line1[ux1] >> sh1) & 15u;
+    const bool o10 = ((clut_mask >> n10) & 1u) != 0u;
+    const bool o11 = ((clut_mask >> n11) & 1u) != 0u;
+
+    if (n00 == n10 && n00 == n01 && n00 == n11) {
+        if (!o00) return false;
+        *out_color = mod_clut[n00];
+        return true;
+    }
+
+    const uint32_t inv_u = 256u - fu;
+    const uint32_t inv_v = 256u - fv;
+    const uint32_t w00 = (inv_u * inv_v) >> 8u;
+    const uint32_t w10 = (fu    * inv_v) >> 8u;
+    const uint32_t w01 = (inv_u * fv)    >> 8u;
+    const uint32_t w11 = 256u - w00 - w10 - w01;
+
+    if (o00 && o10 && o01 && o11) {
+        const uint16_t t00 = mod_clut[n00];
+        const uint16_t t10 = mod_clut[n10];
+        const uint16_t t01 = mod_clut[n01];
+        const uint16_t t11 = mod_clut[n11];
+        const uint32_t r = ((t00 & 31u) * w00 + (t10 & 31u) * w10 +
+                            (t01 & 31u) * w01 + (t11 & 31u) * w11 + 128u) >> 8u;
+        const uint32_t g = (((t00 >> 5u) & 31u) * w00 + ((t10 >> 5u) & 31u) * w10 +
+                            ((t01 >> 5u) & 31u) * w01 + ((t11 >> 5u) & 31u) * w11 + 128u) >> 8u;
+        const uint32_t b = (((t00 >> 10u) & 31u) * w00 + ((t10 >> 10u) & 31u) * w10 +
+                            ((t01 >> 10u) & 31u) * w01 + ((t11 >> 10u) & 31u) * w11 + 128u) >> 8u;
+        uint16_t out = (uint16_t)(r | (g << 5u) | (b << 10u));
+        const uint32_t semi_w = ((t00 & VRAM_MASK_BIT) ? w00 : 0u) +
+                                ((t10 & VRAM_MASK_BIT) ? w10 : 0u) +
+                                ((t01 & VRAM_MASK_BIT) ? w01 : 0u) +
+                                ((t11 & VRAM_MASK_BIT) ? w11 : 0u);
+        if (semi_w >= 128u)
+            out |= VRAM_MASK_BIT;
+        *out_color = out;
+        return true;
+    }
+
+    uint32_t opaque_w = 0u, semi_w = 0u;
+    uint32_t r_sum = 0u, g_sum = 0u, b_sum = 0u;
+    const bool os[4] = {o00, o10, o01, o11};
+    const uint16_t ts[4] = {mod_clut[n00], mod_clut[n10], mod_clut[n01], mod_clut[n11]};
+    const uint32_t ws[4] = {w00, w10, w01, w11};
+    for (int k = 0; k < 4; ++k) {
+        if (os[k] && ws[k]) {
+            const uint16_t t = ts[k];
+            const uint32_t w = ws[k];
+            opaque_w += w;
+            if (t & VRAM_MASK_BIT) semi_w += w;
+            r_sum += (uint32_t)(t & 31u) * w;
+            g_sum += (uint32_t)((t >> 5u) & 31u) * w;
+            b_sum += (uint32_t)((t >> 10u) & 31u) * w;
+        }
+    }
+    if (opaque_w < 128u)
+        return false;
+    const uint32_t half = opaque_w >> 1u;
+    uint32_t r = (r_sum + half) / opaque_w;
+    uint32_t g = (g_sum + half) / opaque_w;
+    uint32_t b = (b_sum + half) / opaque_w;
+    if (r > 31u) r = 31u;
+    if (g > 31u) g = 31u;
+    if (b > 31u) b = 31u;
+    uint16_t out = (uint16_t)(r | (g << 5u) | (b << 10u));
+    if (semi_w * 2u >= opaque_w)
+        out |= VRAM_MASK_BIT;
+    *out_color = out;
+    return true;
+}
+
+static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *op,
+                                         int band_y0, int band_y1, int s)
+{
+    const int h_top = max_int(op->h_top, band_y0);
+    const int h_bottom = min_int(op->h_bottom, band_y1);
+    if (h_top >= h_bottom)
+        return;
+
+    const int margin = penyu_gpu_wide_margin(host);
+    const int wide_width = 320 + margin * 2;
+    const int hd_width = wide_width * s;
+    const int h_margin = margin * s;
+    const int h_left = op->h_left;
+    const int h_right = op->h_right;
+    const int max_d = h_right - h_left - 1;
+
+    const int h_bias_a = op->h_bias_a;
+    const int h_bias_b = op->h_bias_b;
+    const int h_bias_c = op->h_bias_c;
+    const int h_step_ea = op->h_step_ea;
+    const int h_step_eb = op->h_step_eb;
+    const int h_step_ec = op->h_step_ec;
+    const int h_step_ea_y = op->h_step_ea_y;
+    const int h_step_eb_y = op->h_step_eb_y;
+    const int h_step_ec_y = op->h_step_ec_y;
+
+    int ea_row = (op->hc_x - op->hb_x) * (h_top - op->hb_y) - (op->hc_y - op->hb_y) * (h_left - op->hb_x);
+    int eb_row = (op->ha_x - op->hc_x) * (h_top - op->hc_y) - (op->ha_y - op->hc_y) * (h_left - op->hc_x);
+    int ec_row = (op->hb_x - op->ha_x) * (h_top - op->ha_y) - (op->hb_y - op->ha_y) * (h_left - op->ha_x);
+
+    const uint8_t flags = op->flags;
+    const bool is_textured = (flags & GP0_F_TEXTURED) != 0u;
+    const bool is_smooth = (flags & GP0_F_SMOOTH) != 0u;
+    const bool is_raw = (flags & GP0_F_RAW) != 0u;
+    const bool is_semi = (flags & GP0_F_SEMI) != 0u;
+    const bool filter_tex = (flags & GP0_F_FILTER_TEX) != 0u;
+    const bool use_dither = (flags & GP0_F_DITHER) != 0u;
+    const bool fast_opaque = (flags & GP0_F_FAST_OPAQUE) != 0u;
+    const bool use_mod_clut4 = (flags & GP0_F_MOD_CLUT4) != 0u;
+    const bool need_bary = is_smooth || is_textured;
+
+    const uint16_t *vram = host->vram;
+    const Gp0Texture tex = op->tex;
+    const uint16_t *palette = vram + tex.clut_y * PENYU_VRAM_WIDTH;
+    const int u_min = op->u_min, u_max = op->u_max;
+    const int v_min = op->v_min, v_max = op->v_max;
+    const int32_t du_fp = op->du_fp, dv_fp = op->dv_fp;
+    const int32_t dr_fp = op->dr_fp, dg_fp = op->dg_fp, db_fp = op->db_fp;
+    const unsigned t_mask_x = op->t_mask_x, t_off_x = op->t_off_x;
+    const unsigned t_mask_y = op->t_mask_y, t_off_y = op->t_off_y;
+    const bool no_tex_mask = (t_mask_x | t_mask_y) == 0u;
+    const int flat_r = op->flat_r, flat_g = op->flat_g, flat_b = op->flat_b;
+    const uint8_t tex_mode = op->tex_mode;
+
+    /* Specialized Path 1: Ultra-fast 4-bit CLUT opaque unfiltered (no tex_mask, pre-modulated LUT). */
+    if (is_textured && fast_opaque && !filter_tex && use_mod_clut4 && no_tex_mask) {
+        const uint16_t *clut16 = op->mod_clut;
+        const uint16_t clut_mask = op->mod_clut_mask;
+        const uint16_t *vram_page = vram + (size_t)tex.y * PENYU_VRAM_WIDTH;
+        const unsigned tex_x = tex.x;
+        const bool no_x_wrap = (tex_x + ((unsigned)u_max >> 2u)) <= VRAM_X_MASK;
+
+        for (int hy = h_top; hy < h_bottom;
+             ++hy, ea_row += h_step_ea_y, eb_row += h_step_eb_y, ec_row += h_step_ec_y) {
+            int d_min = 0, d_max = max_d;
+            if (!clip_edge_span(ea_row + h_bias_a, h_step_ea, &d_min, &d_max) ||
+                !clip_edge_span(eb_row + h_bias_b, h_step_eb, &d_min, &d_max) ||
+                !clip_edge_span(ec_row + h_bias_c, h_step_ec, &d_min, &d_max)) {
+                continue;
+            }
+            const int ea = ea_row + h_step_ea * d_min;
+            const int eb = eb_row + h_step_eb * d_min;
+            const int ec = ec_row + h_step_ec * d_min;
+            const float wa = (float)ea * op->h_inv_area;
+            const float wb = (float)eb * op->h_inv_area;
+            const float wc = (float)ec * op->h_inv_area;
+            int32_t u_fp = (int32_t)((op->a_u * wa + op->b_u * wb + op->c_u * wc) * 65536.0f);
+            int32_t v_fp = (int32_t)((op->a_v * wa + op->b_v * wb + op->c_v * wc) * 65536.0f);
+
+            uint16_t *hd_line = host->hd_vram + (size_t)hy * (size_t)hd_width + h_margin;
+            const int hx_end = h_left + d_max + 1;
+            if (no_x_wrap) {
+                const uint16_t *vram_base = vram_page + tex_x;
+                for (int hx = h_left + d_min; hx < hx_end; ++hx) {
+                    int ui = u_fp >> 16;
+                    int vi = v_fp >> 16;
+                    if (ui < u_min) ui = u_min; else if (ui > u_max) ui = u_max;
+                    if (vi < v_min) vi = v_min; else if (vi > v_max) vi = v_max;
+                    const uint16_t packed = vram_base[(size_t)(unsigned)vi * PENYU_VRAM_WIDTH + ((unsigned)ui >> 2u)];
+                    const unsigned nib = (packed >> (((unsigned)ui & 3u) << 2u)) & 15u;
+                    if ((clut_mask >> nib) & 1u)
+                        hd_line[hx] = clut16[nib];
+                    u_fp += du_fp;
+                    v_fp += dv_fp;
+                }
+            } else {
+                for (int hx = h_left + d_min; hx < hx_end; ++hx) {
+                    int ui = u_fp >> 16;
+                    int vi = v_fp >> 16;
+                    if (ui < u_min) ui = u_min; else if (ui > u_max) ui = u_max;
+                    if (vi < v_min) vi = v_min; else if (vi > v_max) vi = v_max;
+                    const uint16_t packed = vram_page[(size_t)(unsigned)vi * PENYU_VRAM_WIDTH +
+                                                      ((tex_x + ((unsigned)ui >> 2u)) & VRAM_X_MASK)];
+                    const unsigned nib = (packed >> (((unsigned)ui & 3u) << 2u)) & 15u;
+                    if ((clut_mask >> nib) & 1u)
+                        hd_line[hx] = clut16[nib];
+                    u_fp += du_fp;
+                    v_fp += dv_fp;
+                }
+            }
+        }
+        return;
+    }
+
+    /* Specialized Path 2: Fast 4-bit CLUT character billboard (filtered, constant V per scanline!). */
+    if (is_textured && fast_opaque && filter_tex && use_mod_clut4 && no_tex_mask && abs_int(dv_fp) <= 64) {
+        const uint16_t *clut16 = op->mod_clut;
+        const uint16_t clut_mask = op->mod_clut_mask;
+        const int32_t v_lo = v_min << 16;
+        const int32_t v_hi = v_max << 16;
+
+        for (int hy = h_top; hy < h_bottom;
+             ++hy, ea_row += h_step_ea_y, eb_row += h_step_eb_y, ec_row += h_step_ec_y) {
+            int d_min = 0, d_max = max_d;
+            if (!clip_edge_span(ea_row + h_bias_a, h_step_ea, &d_min, &d_max) ||
+                !clip_edge_span(eb_row + h_bias_b, h_step_eb, &d_min, &d_max) ||
+                !clip_edge_span(ec_row + h_bias_c, h_step_ec, &d_min, &d_max)) {
+                continue;
+            }
+            const int ea = ea_row + h_step_ea * d_min;
+            const int eb = eb_row + h_step_eb * d_min;
+            const int ec = ec_row + h_step_ec * d_min;
+            const float wa = (float)ea * op->h_inv_area;
+            const float wb = (float)eb * op->h_inv_area;
+            const float wc = (float)ec * op->h_inv_area;
+            int32_t u_fp = (int32_t)((op->a_u * wa + op->b_u * wb + op->c_u * wc) * 65536.0f);
+            const int32_t v_fp = (int32_t)((op->a_v * wa + op->b_v * wb + op->c_v * wc) * 65536.0f);
+
+            int32_t vc = v_fp - 32768;
+            if (vc < v_lo) vc = v_lo; else if (vc > v_hi) vc = v_hi;
+            int v0 = vc >> 16;
+            uint32_t fv = (uint32_t)((vc >> 8) & 255);
+            if (tex_mode == 1u)
+                fv = (fv <= 64u) ? 0u : ((fv >= 192u) ? 256u : ((fv - 64u) << 1u));
+            if (fv == 256u) {
+                if (v0 < v_max) ++v0;
+                fv = 0u;
+            }
+            const int v1 = (v0 < v_max) ? (v0 + 1) : v0;
+            const uint16_t *line0 = vram + (size_t)(tex.y + (unsigned)v0) * PENYU_VRAM_WIDTH;
+            const uint16_t *line1 = vram + (size_t)(tex.y + (unsigned)v1) * PENYU_VRAM_WIDTH;
+
+            uint16_t *hd_line = host->hd_vram + (size_t)hy * (size_t)hd_width + h_margin;
+            const int hx_end = h_left + d_max + 1;
+            for (int hx = h_left + d_min; hx < hx_end; ++hx) {
+                uint16_t c;
+                if (sample_clut4_filtered_const_v(line0, line1, clut16, clut_mask,
+                                                  tex.x, u_fp, u_min, u_max, fv, tex_mode, &c)) {
+                    hd_line[hx] = c;
+                }
+                u_fp += du_fp;
+            }
+        }
+        return;
+    }
+
+    /* Specialized Path 3: Opaque textured triangles (4-bit Gouraud, 8-bit, 15-bit, masked, or tilted filtered). */
+    if (is_textured && fast_opaque) {
+        for (int hy = h_top; hy < h_bottom;
+             ++hy, ea_row += h_step_ea_y, eb_row += h_step_eb_y, ec_row += h_step_ec_y) {
+            int d_min = 0, d_max = max_d;
+            if (!clip_edge_span(ea_row + h_bias_a, h_step_ea, &d_min, &d_max) ||
+                !clip_edge_span(eb_row + h_bias_b, h_step_eb, &d_min, &d_max) ||
+                !clip_edge_span(ec_row + h_bias_c, h_step_ec, &d_min, &d_max)) {
+                continue;
+            }
+            const int ea = ea_row + h_step_ea * d_min;
+            const int eb = eb_row + h_step_eb * d_min;
+            const int ec = ec_row + h_step_ec * d_min;
+            const float wa = (float)ea * op->h_inv_area;
+            const float wb = (float)eb * op->h_inv_area;
+            const float wc = (float)ec * op->h_inv_area;
+            int32_t u_fp = (int32_t)((op->a_u * wa + op->b_u * wb + op->c_u * wc) * 65536.0f);
+            int32_t v_fp = (int32_t)((op->a_v * wa + op->b_v * wb + op->c_v * wc) * 65536.0f);
+            int32_t r_fp = flat_r << 16, g_fp = flat_g << 16, b_fp = flat_b << 16;
+            if (is_smooth) {
+                r_fp = (int32_t)((op->a_r * wa + op->b_r * wb + op->c_r * wc) * 65536.0f);
+                g_fp = (int32_t)((op->a_g * wa + op->b_g * wb + op->c_g * wc) * 65536.0f);
+                b_fp = (int32_t)((op->a_b * wa + op->b_b * wb + op->c_b * wc) * 65536.0f);
+            }
+
+            uint16_t *hd_line = host->hd_vram + (size_t)hy * (size_t)hd_width + h_margin;
+            const int hx_end = h_left + d_max + 1;
+            if (!filter_tex) {
+                if (tex.depth == 0u && no_tex_mask && is_smooth) {
+                    const uint16_t *vram_page = vram + (size_t)tex.y * PENYU_VRAM_WIDTH;
+                    const unsigned tex_x = tex.x;
+                    const unsigned clut_x = tex.clut_x;
+                    for (int hx = h_left + d_min; hx < hx_end; ++hx) {
+                        int ui = u_fp >> 16;
+                        int vi = v_fp >> 16;
+                        if (ui < u_min) ui = u_min; else if (ui > u_max) ui = u_max;
+                        if (vi < v_min) vi = v_min; else if (vi > v_max) vi = v_max;
+                        const uint16_t packed = vram_page[(size_t)(unsigned)vi * PENYU_VRAM_WIDTH +
+                                                          ((tex_x + ((unsigned)ui >> 2u)) & VRAM_X_MASK)];
+                        const uint16_t texel = palette[(clut_x + ((packed >> (((unsigned)ui & 3u) << 2u)) & 15u)) & VRAM_X_MASK];
+                        if (texel)
+                            hd_line[hx] = modulate_channels(texel, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                        u_fp += du_fp; v_fp += dv_fp;
+                        r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp;
+                    }
+                } else if (tex.depth == 1u && no_tex_mask && !is_smooth) {
+                    const uint16_t *vram_page = vram + (size_t)tex.y * PENYU_VRAM_WIDTH;
+                    const unsigned tex_x = tex.x;
+                    const unsigned clut_x = tex.clut_x;
+                    for (int hx = h_left + d_min; hx < hx_end; ++hx) {
+                        int ui = u_fp >> 16;
+                        int vi = v_fp >> 16;
+                        if (ui < u_min) ui = u_min; else if (ui > u_max) ui = u_max;
+                        if (vi < v_min) vi = v_min; else if (vi > v_max) vi = v_max;
+                        const uint16_t packed = vram_page[(size_t)(unsigned)vi * PENYU_VRAM_WIDTH +
+                                                          ((tex_x + ((unsigned)ui >> 1u)) & VRAM_X_MASK)];
+                        const uint16_t texel = palette[(clut_x + ((packed >> (((unsigned)ui & 1u) << 3u)) & 255u)) & VRAM_X_MASK];
+                        if (texel)
+                            hd_line[hx] = is_raw ? texel : modulate_channels(texel, flat_r, flat_g, flat_b);
+                        u_fp += du_fp; v_fp += dv_fp;
+                    }
+                } else {
+                    for (int hx = h_left + d_min; hx < hx_end; ++hx) {
+                        int ui = u_fp >> 16;
+                        int vi = v_fp >> 16;
+                        if (ui < u_min) ui = u_min; else if (ui > u_max) ui = u_max;
+                        if (vi < v_min) vi = v_min; else if (vi > v_max) vi = v_max;
+                        const uint16_t texel = sample_tex_fast(vram, palette, tex,
+                                                               wrap_uv(ui, t_mask_x, t_off_x),
+                                                               wrap_uv(vi, t_mask_y, t_off_y));
+                        u_fp += du_fp; v_fp += dv_fp;
+                        if (texel) {
+                            if (is_raw) hd_line[hx] = texel;
+                            else if (is_smooth) hd_line[hx] = modulate_channels(texel, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                            else hd_line[hx] = modulate_channels(texel, flat_r, flat_g, flat_b);
+                        }
+                        if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
+                    }
+                }
+            } else {
+                for (int hx = h_left + d_min; hx < hx_end; ++hx) {
+                    const uint16_t texel = sample_tex_filtered_fp(vram, palette, tex, u_fp, v_fp,
+                                                                  u_min, u_max, v_min, v_max,
+                                                                  t_mask_x, t_off_x, t_mask_y, t_off_y, tex_mode);
+                    u_fp += du_fp; v_fp += dv_fp;
+                    if (texel) {
+                        if (is_raw) hd_line[hx] = texel;
+                        else if (is_smooth) hd_line[hx] = modulate_channels(texel, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                        else hd_line[hx] = modulate_channels(texel, flat_r, flat_g, flat_b);
+                    }
+                    if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
+                }
+            }
+        }
+        return;
+    }
+
+    /* Specialized Path 4: Fast untextured flat opaque triangle (sky / shadows / UI polygons). */
+    if (!is_textured && !is_smooth && fast_opaque) {
+        const uint16_t flat_c = op->flat_rgb555;
+        for (int hy = h_top; hy < h_bottom;
+             ++hy, ea_row += h_step_ea_y, eb_row += h_step_eb_y, ec_row += h_step_ec_y) {
+            int d_min = 0, d_max = max_d;
+            if (!clip_edge_span(ea_row + h_bias_a, h_step_ea, &d_min, &d_max) ||
+                !clip_edge_span(eb_row + h_bias_b, h_step_eb, &d_min, &d_max) ||
+                !clip_edge_span(ec_row + h_bias_c, h_step_ec, &d_min, &d_max)) {
+                continue;
+            }
+            uint16_t *hd_line = host->hd_vram + (size_t)hy * (size_t)hd_width + h_margin;
+            const int hx_end = h_left + d_max + 1;
+            for (int hx = h_left + d_min; hx < hx_end; ++hx)
+                hd_line[hx] = flat_c;
+        }
+        return;
+    }
+
+    /* General path: semi-transparent, Gouraud untextured, or masked triangles. */
+    Gp0BandCtx bctx = {
+        .host = host,
+        .draw = op->draw,
+        .force_mask = op->force_mask,
+        .skip_masked = op->skip_masked,
+        .hd_band_only = true,
+        .band_y0 = band_y0,
+        .band_y1 = band_y1,
+        .band_idx = 1,
+    };
+    const unsigned blend_mode = op->blend_mode;
+    const uint16_t flat_rgb555 = op->flat_rgb555;
+    for (int hy = h_top; hy < h_bottom;
+         ++hy, ea_row += h_step_ea_y, eb_row += h_step_eb_y, ec_row += h_step_ec_y) {
+        int d_min = 0, d_max = max_d;
+        if (!clip_edge_span(ea_row + h_bias_a, h_step_ea, &d_min, &d_max) ||
+            !clip_edge_span(eb_row + h_bias_b, h_step_eb, &d_min, &d_max) ||
+            !clip_edge_span(ec_row + h_bias_c, h_step_ec, &d_min, &d_max)) {
+            continue;
+        }
+        int32_t u_fp = 0, v_fp = 0;
+        int32_t r_fp = flat_r << 16, g_fp = flat_g << 16, b_fp = flat_b << 16;
+        if (need_bary) {
+            const int ea = ea_row + h_step_ea * d_min;
+            const int eb = eb_row + h_step_eb * d_min;
+            const int ec = ec_row + h_step_ec * d_min;
+            const float wa = (float)ea * op->h_inv_area;
+            const float wb = (float)eb * op->h_inv_area;
+            const float wc = (float)ec * op->h_inv_area;
+            if (is_textured) {
+                u_fp = (int32_t)((op->a_u * wa + op->b_u * wb + op->c_u * wc) * 65536.0f);
+                v_fp = (int32_t)((op->a_v * wa + op->b_v * wb + op->c_v * wc) * 65536.0f);
+            }
+            if (is_smooth) {
+                r_fp = (int32_t)((op->a_r * wa + op->b_r * wb + op->c_r * wc) * 65536.0f);
+                g_fp = (int32_t)((op->a_g * wa + op->b_g * wb + op->c_g * wc) * 65536.0f);
+                b_fp = (int32_t)((op->a_b * wa + op->b_b * wb + op->c_b * wc) * 65536.0f);
+            }
+        }
+        uint16_t *hd_line = host->hd_vram + (size_t)hy * (size_t)hd_width + h_margin;
+        const int hx_end = h_left + d_max + 1;
+        for (int hx = h_left + d_min; hx < hx_end; ++hx) {
+            uint16_t color;
+            bool semi = is_semi;
+            if (is_textured) {
+                uint16_t texel;
+                if (filter_tex) {
+                    texel = sample_tex_filtered_fp(vram, palette, tex, u_fp, v_fp,
+                                                   u_min, u_max, v_min, v_max,
+                                                   t_mask_x, t_off_x, t_mask_y, t_off_y, tex_mode);
+                } else {
+                    int ui = u_fp >> 16;
+                    int vi = v_fp >> 16;
+                    if (ui < u_min) ui = u_min; else if (ui > u_max) ui = u_max;
+                    if (vi < v_min) vi = v_min; else if (vi > v_max) vi = v_max;
+                    texel = sample_tex_fast(vram, palette, tex,
+                                            wrap_uv(ui, t_mask_x, t_off_x),
+                                            wrap_uv(vi, t_mask_y, t_off_y));
+                }
+                u_fp += du_fp; v_fp += dv_fp;
+                if (!texel) {
+                    if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
+                    continue;
+                }
+                semi &= (texel & VRAM_MASK_BIT) != 0;
+                if (is_raw) {
+                    color = texel;
+                } else if (is_smooth) {
+                    color = modulate_channels(texel, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                    r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp;
+                } else {
+                    color = modulate_channels(texel, flat_r, flat_g, flat_b);
+                }
+            } else if (is_smooth) {
+                if (use_dither) {
+                    const int d = dither_at(hx, hy);
+                    color = pack_clamped_rgb555((r_fp >> 16) + d, (g_fp >> 16) + d, (b_fp >> 16) + d);
+                } else {
+                    color = pack_clamped_rgb555(r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                }
+                r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp;
+            } else {
+                color = flat_rgb555;
+            }
+            write_geometry_pixel_ctx(&bctx, hd_line + hx, color, semi, blend_mode);
+        }
+    }
+}
+
+static bool pool_push_op(Gp0Pool *p, const Gp0PreparedOp *op)
+{
+    if (p->ops_len >= p->ops_cap) {
+        const size_t next = (p->ops_cap == 0u) ? 1024u : (p->ops_cap * 2u);
+        Gp0PreparedOp *grown = realloc(p->ops, next * sizeof(*grown));
+        if (!grown)
+            return false;
+        p->ops = grown;
+        p->ops_cap = next;
+    }
+    p->ops[p->ops_len++] = *op;
+    return true;
+}
+
+static void prepare_triangle_hd(Gp0Pool *p, PenyuHost *host, const PenyuDrawEnv *draw,
+                                bool force_mask, bool skip_masked,
+                                const Gp0Polygon *style, Gp0Vertex a, Gp0Vertex b, Gp0Vertex c,
+                                int s, int margin, int h_margin)
+{
+    const int y0 = min_int(a.y, min_int(b.y, c.y));
+    const int y1 = max_int(a.y, max_int(b.y, c.y));
+    if (y1 - y0 >= PENYU_VRAM_BANK_HEIGHT)
+        return;
+    const int top = max_int(y0, draw->top);
+    const int bottom = min_int(y1, min_int(draw->bottom, VRAM_Y_MASK) + 1);
+    if (top >= bottom)
+        return;
+    const int x0 = min_int(a.x, min_int(b.x, c.x));
+    const int x1 = max_int(a.x, max_int(b.x, c.x));
+    if (x1 - x0 >= PENYU_VRAM_WIDTH)
+        return;
+    int area = edge(a, b, c.x, c.y);
+    if (!area)
+        return;
+    if (area < 0) {
+        const Gp0Vertex tmp = b;
+        b = c;
+        c = tmp;
+        area = -area;
+    }
+    const bool wide_clip = margin > 0 && draw->left == 0 && draw->right == 319;
+    const int clip_left = wide_clip ? -margin : (int)draw->left;
+    const int clip_right = wide_clip ? (320 + margin) : (min_int(draw->right, VRAM_X_MASK) + 1);
+    const int left = max_int(x0, clip_left);
+    const int right = min_int(x1, clip_right);
+    if (left >= right)
+        return;
+
+    const int h_left = max_int(left * s, -h_margin);
+    const int h_right = min_int(right * s, (320 + margin) * s);
+    if (h_left >= h_right)
+        return;
+
+    Gp0PreparedOp op;
+    memset(&op, 0, sizeof op);
+    op.kind = GP0_OP_TRI;
+    op.h_top = top * s;
+    op.h_bottom = bottom * s;
+    op.h_left = h_left;
+    op.h_right = h_right;
+    op.draw = *draw;
+    op.force_mask = force_mask;
+    op.skip_masked = skip_masked;
+
+    Gp0Vertex ha = a, hb = b, hc = c;
+    ha.x *= s; ha.y *= s;
+    hb.x *= s; hb.y *= s;
+    hc.x *= s; hc.y *= s;
+    op.ha_x = ha.x; op.ha_y = ha.y;
+    op.hb_x = hb.x; op.hb_y = hb.y;
+    op.hc_x = hc.x; op.hc_y = hc.y;
+    op.h_bias_a = edge_bias(hb, hc);
+    op.h_bias_b = edge_bias(hc, ha);
+    op.h_bias_c = edge_bias(ha, hb);
+    op.h_step_ea = hb.y - hc.y;
+    op.h_step_eb = hc.y - ha.y;
+    op.h_step_ec = ha.y - hb.y;
+    op.h_step_ea_y = hc.x - hb.x;
+    op.h_step_eb_y = ha.x - hc.x;
+    op.h_step_ec_y = hb.x - ha.x;
+    op.h_inv_area = 1.0f / (float)((int64_t)area * (int64_t)(s * s));
+
+    const float dwa_dx = (float)op.h_step_ea * op.h_inv_area;
+    const float dwb_dx = (float)op.h_step_eb * op.h_inv_area;
+    const float dwc_dx = (float)op.h_step_ec * op.h_inv_area;
+    op.a_u = (float)a.u; op.b_u = (float)b.u; op.c_u = (float)c.u;
+    op.a_v = (float)a.v; op.b_v = (float)b.v; op.c_v = (float)c.v;
+    op.du_fp = (int32_t)((op.a_u * dwa_dx + op.b_u * dwb_dx + op.c_u * dwc_dx) * 65536.0f);
+    op.dv_fp = (int32_t)((op.a_v * dwa_dx + op.b_v * dwb_dx + op.c_v * dwc_dx) * 65536.0f);
+    op.a_r = (float)(a.rgb & 255u); op.a_g = (float)(a.rgb >> 8 & 255u); op.a_b = (float)(a.rgb >> 16 & 255u);
+    op.b_r = (float)(b.rgb & 255u); op.b_g = (float)(b.rgb >> 8 & 255u); op.b_b = (float)(b.rgb >> 16 & 255u);
+    op.c_r = (float)(c.rgb & 255u); op.c_g = (float)(c.rgb >> 8 & 255u); op.c_b = (float)(c.rgb >> 16 & 255u);
+    op.dr_fp = (int32_t)((op.a_r * dwa_dx + op.b_r * dwb_dx + op.c_r * dwc_dx) * 65536.0f);
+    op.dg_fp = (int32_t)((op.a_g * dwa_dx + op.b_g * dwb_dx + op.c_g * dwc_dx) * 65536.0f);
+    op.db_fp = (int32_t)((op.a_b * dwa_dx + op.b_b * dwb_dx + op.c_b * dwc_dx) * 65536.0f);
+    op.u_min = min_int(a.u, min_int(b.u, c.u));
+    op.u_max = max_int(a.u, max_int(b.u, c.u));
+    op.v_min = min_int(a.v, min_int(b.v, c.v));
+    op.v_max = max_int(a.v, max_int(b.v, c.v));
+    op.flat_r = (int)(a.rgb & 255u);
+    op.flat_g = (int)((a.rgb >> 8u) & 255u);
+    op.flat_b = (int)((a.rgb >> 16u) & 255u);
+    op.flat_rgb555 = penyu_gpu_rgb555(a.rgb);
+    op.tex = style->texture;
+    op.blend_mode = style->blend_mode;
+    op.t_mask_x = draw->texture_mask_x;
+    op.t_off_x = draw->texture_offset_x;
+    op.t_mask_y = draw->texture_mask_y;
+    op.t_off_y = draw->texture_offset_y;
+
+    const uint8_t tex_filter = host->config.tex_filter;
+    const bool filter_tex = style->textured &&
+                            ((tex_filter == 2u) || (tex_filter == 1u && style->is_sprite_quad));
+    const bool use_dither = style->dither && !host->config.disable_dither;
+    const bool fast_opaque = !style->semi && !skip_masked && !force_mask;
+
+    uint8_t flags = 0u;
+    if (style->textured) flags |= GP0_F_TEXTURED;
+    if (style->smooth) flags |= GP0_F_SMOOTH;
+    if (style->raw) flags |= GP0_F_RAW;
+    if (style->semi) flags |= GP0_F_SEMI;
+    if (filter_tex) flags |= GP0_F_FILTER_TEX;
+    if (use_dither) flags |= GP0_F_DITHER;
+    if (fast_opaque) flags |= GP0_F_FAST_OPAQUE;
+
+    if (style->textured && fast_opaque && !style->smooth && style->texture.depth == 0u) {
+        const uint16_t *vram = penyu_gpu_require_vram(host);
+        const uint16_t *palette = vram + style->texture.clut_y * PENYU_VRAM_WIDTH;
+        uint16_t mask = 0u;
+        for (unsigned i = 0u; i < 16u; ++i) {
+            const uint16_t raw = palette[(style->texture.clut_x + i) & VRAM_X_MASK];
+            if (raw) {
+                mask |= (uint16_t)(1u << i);
+                op.mod_clut[i] = style->raw ? raw : modulate_channels(raw, op.flat_r, op.flat_g, op.flat_b);
+            } else {
+                op.mod_clut[i] = 0u;
+            }
+        }
+        op.mod_clut_mask = mask;
+        flags |= GP0_F_MOD_CLUT4;
+    }
+
+    op.flags = flags;
+    op.tex_mode = (tex_filter == 2u) ? 2u : 1u;
+    ++g_gp0_tris_accum;
+    if (filter_tex)
+        ++g_gp0_filt_tris_accum;
+    pool_push_op(p, &op);
+}
+
+static void run_gp0_strip(int s_idx)
+{
+    Gp0Pool *p = &g_gp0_pool;
+    PenyuHost *host = p->job_host;
+    const int s = p->job_hd_scale;
+    const int y0 = p->strip_y0[s_idx];
+    const int y1 = p->strip_y1[s_idx];
+    const uint32_t begin = p->strip_offsets[s_idx];
+    const uint32_t end = p->strip_offsets[s_idx + 1];
+
+    for (uint32_t k = begin; k < end; ++k) {
+        const Gp0PreparedOp *op = &p->ops[p->strip_items[k]];
+        if (op->kind == GP0_OP_TRI) {
+            rasterize_prepared_tri_strip(host, op, y0, y1, s);
+        } else {
+            Gp0BandCtx ctx = {
+                .host = host,
+                .draw = op->draw,
+                .force_mask = op->force_mask,
+                .skip_masked = op->skip_masked,
+                .hd_band_only = true,
+                .band_y0 = y0,
+                .band_y1 = y1,
+                .band_idx = 1,
+            };
+            if (op->kind == GP0_OP_RECT) {
+                draw_rectangle_band(&ctx, op->raw_cmd.bytes, op->raw_cmd.word);
+            } else {
+                draw_lines_band(&ctx, op->raw_cmd.bytes, op->raw_cmd.word, op->raw_cmd.words);
+            }
+        }
+    }
+}
 
 static void run_gp0_band(int band_idx)
 {
@@ -1257,27 +2095,13 @@ static void run_gp0_band(int band_idx)
         return;
     }
 
-    const int span = p->job_max_hy - p->job_min_hy;
-    const int y0 = p->job_min_hy + (span * band_idx) / n;
-    const int y1 = p->job_min_hy + (span * (band_idx + 1)) / n;
-
-    Gp0BandCtx ctx = {
-        .host = p->job_host,
-        .draw = p->job_init_draw,
-        .force_mask = p->job_init_force_mask,
-        .skip_masked = p->job_init_skip_masked,
-        .hd_band_only = true,
-        .band_y0 = y0,
-        .band_y1 = y1,
-        .band_idx = band_idx,
-    };
-    for (size_t i = 0; i < p->job_count; ++i) {
-        execute_draw_cmd_band(&ctx, &p->job_cmds[i]);
-    }
-    if (band_idx == 0) {
-        p->out_draw = ctx.draw;
-        p->out_force_mask = ctx.force_mask;
-        p->out_skip_masked = ctx.skip_masked;
+    (void)band_idx;
+    const int num_strips = p->num_strips;
+    for (;;) {
+        const int s_idx = __atomic_fetch_add(&p->next_strip, 1, __ATOMIC_RELAXED);
+        if (s_idx >= num_strips)
+            break;
+        run_gp0_strip(s_idx);
     }
 }
 
@@ -1337,7 +2161,7 @@ static void gp0_pool_ensure_init(PenyuHost *host)
         const bool have_attr = (scePthreadAttrInit(&attr) == 0);
         if (have_attr) {
             scePthreadAttrSetstacksize(&attr, 256u * 1024u);
-            /* Pin each GP0 worker to its own Jaguar CPU core (cores 1, 2, 3). */
+            /* Pin each GP0 worker to its own Jaguar CPU core (cores 1..5). */
             scePthreadAttrSetaffinity(&attr, UINT64_C(1) << (unsigned)(i + 1));
         }
         int32_t rc = scePthreadCreate(&p->workers[i], have_attr ? &attr : NULL,
@@ -1381,6 +2205,14 @@ uint64_t penyu_gpu_consume_draw_ot_us(uint32_t *out_calls)
     return us;
 }
 
+void penyu_gpu_consume_tri_stats(uint32_t *out_tris, uint32_t *out_filtered_tris)
+{
+    if (out_tris) *out_tris = g_gp0_tris_accum;
+    if (out_filtered_tris) *out_filtered_tris = g_gp0_filt_tris_accum;
+    g_gp0_tris_accum = 0;
+    g_gp0_filt_tris_accum = 0;
+}
+
 void penyu_gpu_shutdown_workers(void)
 {
     Gp0Pool *p = &g_gp0_pool;
@@ -1407,6 +2239,13 @@ void penyu_gpu_shutdown_workers(void)
     free(p->cmds);
     p->cmds = NULL;
     p->cmd_cap = 0;
+    free(p->ops);
+    p->ops = NULL;
+    p->ops_cap = 0;
+    p->ops_len = 0;
+    free(p->strip_items);
+    p->strip_items = NULL;
+    p->strip_items_cap = 0;
 }
 
 void penyu_gpu_parallel_for_rows(int total_rows, int row_granularity,
@@ -1450,44 +2289,222 @@ static void flush_hd_batch(PenyuHost *host, const Gp0RecordedCmd *cmds, size_t c
     if (count == 0)
         return;
 
-    /* Find the active HD vertical clip range for balanced 6-band splitting across PS1 double-buffers. */
-    int min_top = host->draw.top;
-    int max_bot = min_int(host->draw.bottom, VRAM_Y_MASK) + 1;
-    size_t draw_ops = 0;
+    Gp0Pool *p = &g_gp0_pool;
+    p->ops_len = 0;
+
+    const int margin = penyu_gpu_wide_margin(host);
+    const int h_margin = margin * s;
+
+    /* Single-pass pre-parse: separates offscreen 1x VRAM draws (executed immediately) from
+       onscreen HD ops (precomputed once and binned into 24 horizontal strips for work-stealing). */
+    Gp0BandCtx cur = {
+        .host = host,
+        .draw = host->draw,
+        .force_mask = host->vram_force_mask_bit,
+        .skip_masked = host->vram_skip_masked,
+        .hd_band_only = false,
+        .band_y0 = 0,
+        .band_y1 = PENYU_VRAM_BANK_HEIGHT * s,
+        .band_idx = 0,
+    };
+
     for (size_t i = 0; i < count; ++i) {
-        const unsigned op = cmds[i].op;
-        if (op == 0xe3u) {
-            const int t = (int)((cmds[i].word >> 10) & VRAM_Y_MASK);
-            if (t < min_top) min_top = t;
-        } else if (op == 0xe4u) {
-            const int b = min_int((int)((cmds[i].word >> 10) & VRAM_Y_MASK), VRAM_Y_MASK) + 1;
-            if (b > max_bot) max_bot = b;
-        } else if (op >= 0x20u && op <= 0x7fu) {
-            ++draw_ops;
+        const Gp0RecordedCmd *cmd = &cmds[i];
+        const unsigned op = cmd->op;
+        if (op >= 0xe1u && op <= 0xe6u) {
+            set_draw_state_ctx(&cur, op, cmd->word);
+            continue;
+        }
+
+        const bool wide_clip = margin > 0 && cur.draw.left == 0 && cur.draw.right == 319;
+        const bool offscreen_only = !wide_clip && (int)cur.draw.left >= 320;
+        if (offscreen_only) {
+            execute_draw_cmd_band(&cur, cmd);
+            continue;
+        }
+
+        if (op >= 0x20u && op < 0x40u) {
+            const uint8_t *bytes = cmd->bytes;
+            const uint32_t command = cmd->word;
+            const unsigned vcount = (op & 8u) ? 4u : 3u;
+            Gp0Polygon style = {
+                .smooth = (op & 16u) != 0u,
+                .textured = (op & 4u) != 0u,
+                .raw = (op & 1u) != 0u,
+                .semi = (op & 2u) != 0u,
+            };
+            const uint32_t flat_color = command & 0xffffffu;
+            Gp0Vertex vertices[4];
+            unsigned cursor = style.smooth ? 0u : 1u;
+            unsigned page = cur.draw.texture_page;
+            for (unsigned idx = 0u; idx < vcount; ++idx) {
+                const uint32_t rgb = style.smooth ? read_word(bytes + cursor++ * 4u) : flat_color;
+                const uint32_t xy = read_word(bytes + cursor++ * 4u);
+                const uint32_t uv = style.textured ? read_word(bytes + cursor++ * 4u) : 0u;
+                vertices[idx] = vertex(&cur.draw, xy, rgb, uv);
+                if (style.textured && idx == 0u) {
+                    style.texture.clut_x = (uv >> 12u) & 0x3f0u;
+                    style.texture.clut_y = uv >> 22u;
+                }
+                if (style.textured && idx == 1u)
+                    page = uv >> 16u;
+            }
+            if (style.textured) {
+                cur.draw.texture_page = (uint16_t)((cur.draw.texture_page & 0x3400u) | (page & 0x09ffu));
+                style.texture.x = (page & 15u) << 6u;
+                style.texture.y = ((page & 16u) << 4u) | ((page >> 2u) & 0x600u);
+                style.texture.depth = (page >> 7u) & 3u;
+            }
+            style.blend_mode = (page >> 5u) & 3u;
+            style.dither = style.smooth && (cur.draw.texture_page & 0x200u) != 0u;
+            if (vcount == 4u && style.textured)
+                style.is_sprite_quad = gp0_is_sprite_quad(vertices);
+
+            prepare_triangle_hd(p, host, &cur.draw, cur.force_mask, cur.skip_masked,
+                                &style, vertices[0], vertices[1], vertices[2], s, margin, h_margin);
+            if (vcount == 4u) {
+                prepare_triangle_hd(p, host, &cur.draw, cur.force_mask, cur.skip_masked,
+                                    &style, vertices[1], vertices[2], vertices[3], s, margin, h_margin);
+            }
+        } else if (op >= 0x60u && op <= 0x7fu) {
+            static const int fixed_size[] = {0, 1, 8, 16};
+            const unsigned mode = (op >> 3u) & 3u;
+            const bool textured = (op & 4u) != 0u;
+            const uint32_t xy = read_word(cmd->bytes + 4);
+            const int y = signed_coord(xy >> 16) + cur.draw.offset_y;
+            const uint32_t size = (mode == 0u) ? read_word(cmd->bytes + (textured ? 12 : 8)) : 0u;
+            const int height = (mode == 0u) ? (int)((size >> 16) & VRAM_Y_MASK) : fixed_size[mode];
+            const int top = max_int(y, cur.draw.top);
+            const int bottom = min_int(y + height, min_int(cur.draw.bottom, VRAM_Y_MASK) + 1);
+            if (top < bottom) {
+                Gp0PreparedOp rop;
+                memset(&rop, 0, sizeof rop);
+                rop.kind = GP0_OP_RECT;
+                rop.h_top = top * s;
+                rop.h_bottom = bottom * s;
+                rop.raw_cmd = *cmd;
+                rop.draw = cur.draw;
+                rop.force_mask = cur.force_mask;
+                rop.skip_masked = cur.skip_masked;
+                pool_push_op(p, &rop);
+            }
+        } else if (op >= 0x40u && op < 0x60u) {
+            const int top = cur.draw.top;
+            const int bottom = min_int(cur.draw.bottom, VRAM_Y_MASK) + 1;
+            if (top < bottom) {
+                Gp0PreparedOp lop;
+                memset(&lop, 0, sizeof lop);
+                lop.kind = GP0_OP_LINE;
+                lop.h_top = top * s;
+                lop.h_bottom = bottom * s;
+                lop.raw_cmd = *cmd;
+                lop.draw = cur.draw;
+                lop.force_mask = cur.force_mask;
+                lop.skip_masked = cur.skip_masked;
+                pool_push_op(p, &lop);
+            }
         }
     }
-    if (min_top < 0) min_top = 0;
-    if (max_bot > PENYU_VRAM_BANK_HEIGHT) max_bot = PENYU_VRAM_BANK_HEIGHT;
-    if (min_top >= max_bot) {
-        min_top = 0;
-        max_bot = PENYU_VRAM_BANK_HEIGHT;
+
+    host->draw = cur.draw;
+    host->vram_force_mask_bit = cur.force_mask;
+    host->vram_skip_masked = cur.skip_masked;
+
+    if (p->ops_len == 0u)
+        return;
+
+    /* Compute tight active HD Y range strictly from actual onscreen ops (fixes PS1 double-buffer 50% idle bug). */
+    int min_hy = PENYU_VRAM_BANK_HEIGHT * s;
+    int max_hy = 0;
+    for (size_t i = 0; i < p->ops_len; ++i) {
+        if (p->ops[i].h_top < min_hy) min_hy = p->ops[i].h_top;
+        if (p->ops[i].h_bottom > max_hy) max_hy = p->ops[i].h_bottom;
+    }
+    if (min_hy < 0) min_hy = 0;
+    if (max_hy > PENYU_VRAM_BANK_HEIGHT * s) max_hy = PENYU_VRAM_BANK_HEIGHT * s;
+    const int span = max_hy - min_hy;
+    if (span <= 0)
+        return;
+
+    int num_strips = (span + 23) / 24;
+    if (num_strips > GP0_MAX_STRIPS) num_strips = GP0_MAX_STRIPS;
+    if (num_strips < 1) num_strips = 1;
+    p->num_strips = num_strips;
+    for (int k = 0; k < num_strips; ++k) {
+        p->strip_y0[k] = min_hy + (span * k) / num_strips;
+        p->strip_y1[k] = min_hy + (span * (k + 1)) / num_strips;
     }
 
-    Gp0Pool *p = &g_gp0_pool;
+    /* Count ops per strip and build CSR strip bin list preserving exact PS1 painter's order. */
+    uint32_t counts[GP0_MAX_STRIPS];
+    memset(counts, 0, sizeof counts);
+    size_t total_refs = 0u;
+    for (size_t i = 0; i < p->ops_len; ++i) {
+        const int ht = max_int(p->ops[i].h_top, min_hy);
+        const int hb = min_int(p->ops[i].h_bottom, max_hy);
+        if (ht >= hb)
+            continue;
+        int s0 = ((ht - min_hy) * num_strips) / span;
+        int s1 = (((hb - 1) - min_hy) * num_strips) / span;
+        if (s0 < 0) s0 = 0;
+        if (s1 >= num_strips) s1 = num_strips - 1;
+        while (s0 > 0 && p->strip_y1[s0 - 1] > ht) --s0;
+        while (s0 < num_strips && p->strip_y1[s0] <= ht) ++s0;
+        while (s1 + 1 < num_strips && p->strip_y0[s1 + 1] < hb) ++s1;
+        while (s1 >= 0 && p->strip_y0[s1] >= hb) --s1;
+        for (int k = s0; k <= s1; ++k) {
+            ++counts[k];
+            ++total_refs;
+        }
+    }
+    if (total_refs == 0u)
+        return;
+
+    if (total_refs > p->strip_items_cap) {
+        size_t next = p->strip_items_cap ? p->strip_items_cap : 4096u;
+        while (next < total_refs) next *= 2u;
+        uint32_t *grown = realloc(p->strip_items, next * sizeof(*grown));
+        if (!grown)
+            return;
+        p->strip_items = grown;
+        p->strip_items_cap = next;
+    }
+
+    uint32_t write_pos[GP0_MAX_STRIPS];
+    uint32_t acc = 0u;
+    for (int k = 0; k < num_strips; ++k) {
+        p->strip_offsets[k] = acc;
+        write_pos[k] = acc;
+        acc += counts[k];
+    }
+    p->strip_offsets[num_strips] = acc;
+
+    for (size_t i = 0; i < p->ops_len; ++i) {
+        const int ht = max_int(p->ops[i].h_top, min_hy);
+        const int hb = min_int(p->ops[i].h_bottom, max_hy);
+        if (ht >= hb)
+            continue;
+        int s0 = ((ht - min_hy) * num_strips) / span;
+        int s1 = (((hb - 1) - min_hy) * num_strips) / span;
+        if (s0 < 0) s0 = 0;
+        if (s1 >= num_strips) s1 = num_strips - 1;
+        while (s0 > 0 && p->strip_y1[s0 - 1] > ht) --s0;
+        while (s0 < num_strips && p->strip_y1[s0] <= ht) ++s0;
+        while (s1 + 1 < num_strips && p->strip_y0[s1 + 1] < hb) ++s1;
+        while (s1 >= 0 && p->strip_y0[s1] >= hb) --s1;
+        for (int k = s0; k <= s1; ++k) {
+            p->strip_items[write_pos[k]++] = (uint32_t)i;
+        }
+    }
+
     p->job_kind = GP0_JOB_BAND;
     p->job_host = host;
-    p->job_cmds = cmds;
-    p->job_count = count;
-    p->job_init_draw = host->draw;
-    p->job_init_force_mask = host->vram_force_mask_bit;
-    p->job_init_skip_masked = host->vram_skip_masked;
-    p->job_min_hy = min_top * s;
-    p->job_max_hy = max_bot * s;
+    p->job_hd_scale = s;
+    p->next_strip = 0;
 
 #ifdef HMBTN_GP0_USE_ORBIS_THREADS
     gp0_pool_ensure_init(host);
-    if (p->pool_ready && p->thread_count > 1 && draw_ops >= 8u &&
-        (p->job_max_hy - p->job_min_hy) >= p->thread_count * 4) {
+    if (p->pool_ready && p->thread_count > 1 && p->ops_len >= 8u && num_strips >= 2) {
         scePthreadMutexLock(&p->mutex);
         p->pending_workers = p->thread_count - 1;
         ++p->generation;
@@ -1501,22 +2518,11 @@ static void flush_hd_batch(PenyuHost *host, const Gp0RecordedCmd *cmds, size_t c
             scePthreadCondWait(&p->cond_done, &p->mutex);
         }
         scePthreadMutexUnlock(&p->mutex);
-
-        host->draw = p->out_draw;
-        host->vram_force_mask_bit = p->out_force_mask;
-        host->vram_skip_masked = p->out_skip_masked;
         return;
     }
 #endif
 
-    (void)draw_ops;
-    const int saved = p->thread_count;
-    p->thread_count = 1;
     run_gp0_band(0);
-    p->thread_count = saved;
-    host->draw = p->out_draw;
-    host->vram_force_mask_bit = p->out_force_mask;
-    host->vram_skip_masked = p->out_skip_masked;
 }
 
 static bool record_cmd(Gp0RecordedCmd **buf, size_t *len, size_t *cap,

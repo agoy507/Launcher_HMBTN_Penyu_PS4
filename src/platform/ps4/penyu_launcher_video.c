@@ -1631,12 +1631,16 @@ static void record_presentation(PenyuLauncherVideo *video) {
         const double seconds = (double)elapsed_us / 1000000.0;
         uint32_t ot_calls = 0;
         const uint64_t ot_us = penyu_gpu_consume_draw_ot_us(&ot_calls);
+        uint32_t total_tris = 0, filt_tris = 0;
+        penyu_gpu_consume_tri_stats(&total_tris, &filt_tris);
         const double ot_ms = video->fps_frames ? ((double)ot_us / 1000.0 / (double)video->fps_frames) : 0.0;
         const double bl_ms = video->fps_frames ? ((double)video->blit_us_accum / 1000.0 / (double)video->fps_frames) : 0.0;
+        const uint32_t tri_pf = video->fps_frames ? (total_tris / video->fps_frames) : 0u;
+        const uint32_t flt_pf = video->fps_frames ? (filt_tris / video->fps_frames) : 0u;
         FILE *log = diagnostics(video);
-        fprintf(log, "HMBTN PS4 presented %u frames in %.3f s (%.2f FPS | ot=%.1fms/%u blit=%.1fms thr=%d res=%d tex=%d)\n",
+        fprintf(log, "HMBTN PS4 presented %u frames in %.3f s (%.2f FPS | ot=%.1fms/%u blit=%.1fms tri=%u/%u thr=%d res=%d tex=%d)\n",
                 video->fps_frames, seconds, video->fps_frames / seconds,
-                ot_ms, ot_calls, bl_ms, penyu_gpu_worker_count(),
+                ot_ms, ot_calls, bl_ms, tri_pf, flt_pf, penyu_gpu_worker_count(),
                 video->res_mode, video->tex_mode);
         fflush(log);
         video->fps_frames = 0;

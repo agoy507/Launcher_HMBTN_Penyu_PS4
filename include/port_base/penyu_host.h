@@ -130,6 +130,7 @@ void penyu_gpu_parallel_for_rows(int total_rows, int row_granularity,
                                  PenyuParallelRowFn fn, void *ctx);
 int penyu_gpu_worker_count(void);
 uint64_t penyu_gpu_consume_draw_ot_us(uint32_t *out_calls);
+void penyu_gpu_consume_tri_stats(uint32_t *out_tris, uint32_t *out_filtered_tris);
 
 uint64_t w2c_host_cd_search(uint64_t context, uint32_t path_offset, uint64_t lba_offset, uint32_t size_offset);
 void w2c_host_cd_read(uint64_t context, uint32_t lba, uint32_t count, uint64_t destination, uint32_t mode);
