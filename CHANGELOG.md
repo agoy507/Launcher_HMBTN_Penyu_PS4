@@ -1,5 +1,8 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.10.0] — PKG `v01.10`
+- **Fix Download PKG GitHub Self-Updater di PS4**: beralih ke endpoint API asset (`api.github.com/repos/.../releases/assets/<id>` dengan header `Accept: application/octet-stream`, header respons hanya ~2 KB vs 5,7 KB pada URL web `github.com` yang melampaui batas header default `libSceHttp`), menaikkan `sceHttpSetResponseHeaderMaxSize` ke 32 KB + pool HTTP ke 256 KB + timeout baca 15 detik, dan menambah `fflush(log)` di semua jalur error `HMBTN UPD:`.
+
 ## [v1.9.0] — PKG `v01.09`
 - **Fix Crash `TRAP=5` (`Unsupported GP0 opcode 0xa0`)**: mengimplementasikan GP0 `0xa0..0xbf` (Copy Rectangle CPU → VRAM) dan `0xc0..0xdf` di `penyu_host_gp0.c`, serta menyamakan penanganan opcode tak dikenal dengan host Penyu asli (log sekali & lewati 1 word, tidak lagi mematikan guest).
 - **Optimasi Performa / FPS**: mendeduplikasi log `bridge_w2c_note_mismatch` per index agar tidak melakukan ratusan kali `fflush()` ke HDD PS4 saat gameplay.

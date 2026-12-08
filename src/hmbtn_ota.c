@@ -750,18 +750,23 @@ bool hmbtn_ota_parse_github_release(const char *json_text, size_t json_len, Hmbt
 
         char name[128] = {0};
         char dl_url[512] = {0};
+        char api_url[512] = {0};
         uint64_t sz = 0;
         if (!json_get_string(obj_s, obj_e, "name", name, sizeof name) ||
             !json_get_string(obj_s, obj_e, "browser_download_url", dl_url, sizeof dl_url))
             continue;
         if (strncmp(dl_url, "https://", 8u) != 0 || !ends_with_pkg(name))
             continue;
+        json_get_string(obj_s, obj_e, "url", api_url, sizeof api_url);
         json_get_u64(obj_s, obj_e, "size", &sz);
 
+        const char *chosen_url = (strncmp(api_url, "https://api.github.com/", 23u) == 0)
+                                     ? api_url
+                                     : dl_url;
         const bool exact = (strcmp(name, HMBTN_PKG_FILENAME) == 0);
         if (exact || !found_fallback) {
             snprintf(out->asset_name, sizeof out->asset_name, "%s", name);
-            snprintf(out->asset_url, sizeof out->asset_url, "%s", dl_url);
+            snprintf(out->asset_url, sizeof out->asset_url, "%s", chosen_url);
             out->asset_size = sz;
             out->valid = true;
             found_fallback = true;
@@ -1164,6 +1169,8 @@ HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
 }
 
 typedef int32_t (*SetAutoRedirectFn)(int32_t id, int32_t isEnable);
+typedef int32_t (*SetRespHeaderMaxFn)(int32_t id, size_t headerSize);
+typedef int32_t (*SetRecvTimeoutFn)(int32_t id, uint32_t usec);
 
 static bool extract_location_header(const char *headers, size_t headers_len,
                                     char *out_url, size_t out_cap)
@@ -1205,6 +1212,7 @@ static bool extract_location_header(const char *headers, size_t headers_len,
 }
 
 static bool ps4_http_open_follow_redirects(int32_t tmpl_id, const char *start_url,
+                                           const char *hop0_accept,
                                            int32_t *out_conn, int32_t *out_req,
                                            FILE *log)
 {
@@ -1214,22 +1222,31 @@ static bool ps4_http_open_follow_redirects(int32_t tmpl_id, const char *start_ur
     for (unsigned hop = 0; hop < 6u; ++hop) {
         int32_t conn_id = sceHttpCreateConnectionWithURL(tmpl_id, current_url, false);
         if (conn_id < 0) {
-            if (log) fprintf(log, "HMBTN UPD: CreateConnection hop=%u failed (0x%08x)\n", hop, (unsigned)conn_id);
+            if (log) {
+                fprintf(log, "HMBTN UPD: CreateConnection hop=%u failed (0x%08x)\n", hop, (unsigned)conn_id);
+                fflush(log);
+            }
             return false;
         }
         int32_t req_id = sceHttpCreateRequestWithURL(conn_id, ORBIS_METHOD_GET, current_url, 0);
         if (req_id < 0) {
-            if (log) fprintf(log, "HMBTN UPD: CreateRequest hop=%u failed (0x%08x)\n", hop, (unsigned)req_id);
+            if (log) {
+                fprintf(log, "HMBTN UPD: CreateRequest hop=%u failed (0x%08x)\n", hop, (unsigned)req_id);
+                fflush(log);
+            }
             sceHttpDeleteConnection(conn_id);
             return false;
         }
         sceHttpAddRequestHeader(req_id, "Cache-Control", "no-cache", 0);
-        if (hop == 0u && strstr(current_url, "api.github.com"))
-            sceHttpAddRequestHeader(req_id, "Accept", "application/vnd.github+json", 0);
+        if (hop == 0u && hop0_accept && hop0_accept[0])
+            sceHttpAddRequestHeader(req_id, "Accept", hop0_accept, 0);
 
         int32_t rc = sceHttpSendRequest(req_id, NULL, 0);
         if (rc < 0) {
-            if (log) fprintf(log, "HMBTN UPD: SendRequest hop=%u failed (0x%08x)\n", hop, (unsigned)rc);
+            if (log) {
+                fprintf(log, "HMBTN UPD: SendRequest hop=%u failed (0x%08x)\n", hop, (unsigned)rc);
+                fflush(log);
+            }
             sceHttpDeleteRequest(req_id);
             sceHttpDeleteConnection(conn_id);
             return false;
@@ -1237,6 +1254,10 @@ static bool ps4_http_open_follow_redirects(int32_t tmpl_id, const char *start_ur
         int32_t status = 0;
         rc = sceHttpGetStatusCode(req_id, &status);
         if (rc < 0) {
+            if (log) {
+                fprintf(log, "HMBTN UPD: GetStatusCode hop=%u failed (0x%08x)\n", hop, (unsigned)rc);
+                fflush(log);
+            }
             sceHttpDeleteRequest(req_id);
             sceHttpDeleteConnection(conn_id);
             return false;
@@ -1250,12 +1271,17 @@ static bool ps4_http_open_follow_redirects(int32_t tmpl_id, const char *start_ur
             char *hdrs = NULL;
             size_t hdr_len = 0;
             char next_url[2048];
-            const bool got_loc = (sceHttpGetAllResponseHeaders(req_id, &hdrs, &hdr_len) >= 0) &&
+            const int32_t hrc = sceHttpGetAllResponseHeaders(req_id, &hdrs, &hdr_len);
+            const bool got_loc = (hrc >= 0) &&
                                  extract_location_header(hdrs, hdr_len, next_url, sizeof next_url);
             sceHttpDeleteRequest(req_id);
             sceHttpDeleteConnection(conn_id);
             if (!got_loc) {
-                if (log) fprintf(log, "HMBTN UPD: HTTP %d missing Location header\n", status);
+                if (log) {
+                    fprintf(log, "HMBTN UPD: HTTP %d missing Location (hrc=0x%08x hdr_len=%zu)\n",
+                            status, (unsigned)hrc, hdr_len);
+                    fflush(log);
+                }
                 return false;
             }
             if (log) {
@@ -1265,7 +1291,10 @@ static bool ps4_http_open_follow_redirects(int32_t tmpl_id, const char *start_ur
             snprintf(current_url, sizeof current_url, "%s", next_url);
             continue;
         }
-        if (log) fprintf(log, "HMBTN UPD: unexpected HTTP status=%d at hop=%u\n", status, hop);
+        if (log) {
+            fprintf(log, "HMBTN UPD: unexpected HTTP status=%d at hop=%u\n", status, hop);
+            fflush(log);
+        }
         sceHttpDeleteRequest(req_id);
         sceHttpDeleteConnection(conn_id);
         return false;
@@ -1301,21 +1330,27 @@ static bool ps4_http_session_open(Ps4HttpSession *s, uint32_t connect_sec, FILE 
     s->ssl_ctx = sceSslInit(SSL_POOLSIZE);
     if (s->ssl_ctx < 0)
         goto fail;
-    s->http_ctx = sceHttpInit(s->net_pool, s->ssl_ctx, LIBHTTP_POOLSIZE);
+    s->http_ctx = sceHttpInit(s->net_pool, s->ssl_ctx, 256u * 1024u);
     if (s->http_ctx < 0)
         goto fail;
-    s->tmpl_id = sceHttpCreateTemplate(s->http_ctx, "HMBTN-PS4-Launcher/1.7", ORBIS_HTTP_VERSION_1_1, 1);
+    s->tmpl_id = sceHttpCreateTemplate(s->http_ctx, "HMBTN-PS4-Launcher/1.10", ORBIS_HTTP_VERSION_1_1, 1);
     if (s->tmpl_id < 0)
         goto fail;
     sceHttpsSetSslCallback(s->tmpl_id, ota_ssl_callback, NULL);
     ((SetAutoRedirectFn)(uintptr_t)sceHttpSetAutoRedirect)(s->tmpl_id, 0);
-    sceHttpSetResolveTimeOut(s->tmpl_id, 3u * 1000u * 1000u);
+    ((SetRespHeaderMaxFn)(uintptr_t)sceHttpSetResponseHeaderMaxSize)(s->tmpl_id, 32768u);
+    sceHttpSetResolveTimeOut(s->tmpl_id, 4u * 1000u * 1000u);
     sceHttpSetConnectTimeOut(s->tmpl_id, connect_sec * 1000u * 1000u);
-    sceHttpSetSendTimeOut(s->tmpl_id, 6u * 1000u * 1000u);
+    sceHttpSetSendTimeOut(s->tmpl_id, 8u * 1000u * 1000u);
+    ((SetRecvTimeoutFn)(uintptr_t)sceHttpSetRecvTimeOut)(s->tmpl_id, 15u * 1000u * 1000u);
     return true;
 
 fail:
-    if (log) fprintf(log, "HMBTN UPD: HTTP session open failed\n");
+    if (log) {
+        fprintf(log, "HMBTN UPD: HTTP session open failed (pool=0x%08x ssl=0x%08x http=0x%08x tmpl=0x%08x)\n",
+                (unsigned)s->net_pool, (unsigned)s->ssl_ctx, (unsigned)s->http_ctx, (unsigned)s->tmpl_id);
+        fflush(log);
+    }
     if (s->tmpl_id >= 0) sceHttpDeleteTemplate(s->tmpl_id);
     if (s->http_ctx >= 0) sceHttpTerm(s->http_ctx);
     if (s->ssl_ctx >= 0) ((SslTermFn)(uintptr_t)sceSslTerm)(s->ssl_ctx);
@@ -1348,6 +1383,7 @@ bool hmbtn_ota_check_github_release_ps4(const char *current_tag,
     int32_t conn_id = -1, req_id = -1;
     bool found_newer = false;
     if (ps4_http_open_follow_redirects(sess.tmpl_id, HMBTN_GITHUB_RELEASE_API_URL,
+                                       "application/vnd.github+json",
                                        &conn_id, &req_id, log)) {
         size_t cap = 16384u, len = 0u;
         const size_t max_bytes = 256u * 1024u;
@@ -1504,8 +1540,12 @@ HmbtnSelfUpdateResult hmbtn_ota_download_and_install_pkg_ps4(const HmbtnGithubRe
     if (!ps4_http_session_open(&sess, 6u, log))
         return HMBTN_SELFUPDATE_FAILED;
 
+    const char *accept_hdr = (strncmp(release->asset_url, "https://api.github.com/", 23u) == 0)
+                                 ? "application/octet-stream"
+                                 : NULL;
     int32_t conn_id = -1, req_id = -1;
-    if (!ps4_http_open_follow_redirects(sess.tmpl_id, release->asset_url, &conn_id, &req_id, log)) {
+    if (!ps4_http_open_follow_redirects(sess.tmpl_id, release->asset_url, accept_hdr,
+                                        &conn_id, &req_id, log)) {
         ps4_http_session_close(&sess);
         return HMBTN_SELFUPDATE_FAILED;
     }
