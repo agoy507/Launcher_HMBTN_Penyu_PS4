@@ -1,10 +1,10 @@
-# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.10)
+# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.11)
 
 Launcher PS4 standalone untuk menjalankan port **Harvest Moon: Back to Nature (Si Penyu)** versi Windows x86-64 (**v2.0+ `hmgame.dll` + `.hmp`** maupun **v1.x `HarvestMoonBTN.exe`**) secara dinamis langsung di PS4 GoldHEN, tanpa perlu mengemas ulang PKG tiap kali ada update game dari Penyu.
 
 - **Title ID**: `HMBT00003`
 - **Content ID**: `UP0000-HMBT00003_00-HMBTNLAUNCHER001`
-- **Versi PKG Terbaru**: `v01.10` (GitHub Release `v1.10.0`)
+- **Versi PKG Terbaru**: `v01.11` (GitHub Release `v1.11.0`)
 - **Target Hardware**: PS4 / PS4 Pro dengan GoldHEN
 
 ---
@@ -27,6 +27,7 @@ Launcher PS4 standalone untuk menjalankan port **Harvest Moon: Back to Nature (S
 ## Fitur Utama
 
 - **Dynamic PE64 Loader + `ms_abi` Bridge**: memuat langsung `hmgame.dll` (v2.0+ stripped PE64 via auto-resolver `.pdata`/AOB/xref) atau `HarvestMoonBTN.exe` (v1.x monolith) pada PS4 dengan triple-buffered 1280×720 direct `sceVideoOut` dan widescreen native **16:9**.
+- **Engine Perhalus Gambar & Tekstur HD (ala DuckStation)**: dilengkapi upscaler **xBRZ 3× multithread** (4 thread CPU PS4, skala eksak `426×240 → 1278×720` + de-dither), **Bilinear 3D** langsung di rasterizer poligon GP0 (anti-atlas bleed & transparan-safe), **Bilinear 720p**, dan **Asli (Nearest)** yang bisa diganti instan dari menu **L3 + R3** (`FILTER GAMBAR`).
 - **Save State & Load State (5 Slot)**: simpan dan muat kondisi permainan di tengah gameplay langsung dari menu **L3 + R3** (`SIMPAN / MUAT STATE`), dieksekusi di checkpoint aman `w2c_host_config(0x400)` dengan verifikasi `guest_sp` dan `CRC-32`.
 - **Built-in Game Data Auto-OTA (`libSceHttp` + `libSceSsl`)**: otomatis mengecek `hmbtn-loader.json` saat boot, mengunduh hanya file yang berubah (`hmgame.dll`, `patch_id.hmp`, `patch_en.hmp`) dengan verifikasi SHA-256 penuh dan cache fingerprint lokal (`ota_cache.txt`). Bebas kill-switch remote, aman offline, dan bisa dimatikan dari menu **L3 + R3**.
 - **GitHub Releases Self-Updater (`libSceBgft` + fallback `/data/pkg/`)**: otomatis mendeteksi rilis PKG launcher lebih baru di GitHub saat boot, mengunduh PKG terverifikasi (`\x7fCNT` + ukuran + SHA-256) ke `/data/pkg/`, lalu mencoba auto-install via `libSceBgft` + `libSceAppInstUtil` (dengan fallback aman 1-klik lewat GoldHEN Package Installer).

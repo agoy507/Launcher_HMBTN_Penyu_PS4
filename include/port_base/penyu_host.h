@@ -81,6 +81,8 @@ typedef struct {
     uint8_t route_scene;
     bool guest_skip;
     bool music_muted;
+    bool bilinear_3d;
+    bool disable_dither;
 } PenyuHostConfig;
 
 struct PenyuGameIdBootImage;

@@ -50,6 +50,84 @@ static uint16_t sample_texture(const uint16_t *vram, Gp0Texture texture, unsigne
     return palette[(texture.clut_x + index) & VRAM_X_MASK];
 }
 
+static uint16_t sample_texture_bilinear(const uint16_t *vram, Gp0Texture texture,
+                                        float uf, float vf,
+                                        int u_min, int u_max, int v_min, int v_max,
+                                        const PenyuDrawEnv *draw)
+{
+    /* Clamp fractional UV inside the triangle's UV bounds to prevent PS1 atlas seam bleed. */
+    if (uf < (float)u_min) uf = (float)u_min;
+    if (uf > (float)u_max) uf = (float)u_max;
+    if (vf < (float)v_min) vf = (float)v_min;
+    if (vf > (float)v_max) vf = (float)v_max;
+
+    const int u_fix = (int)(uf * 256.0f);
+    const int v_fix = (int)(vf * 256.0f);
+    const int u0 = u_fix >> 8;
+    const int v0 = v_fix >> 8;
+    const uint32_t fu = (uint32_t)(u_fix & 255);
+    const uint32_t fv = (uint32_t)(v_fix & 255);
+
+    const unsigned wu0 = wrap_uv(u0, draw->texture_mask_x, draw->texture_offset_x);
+    const unsigned wv0 = wrap_uv(v0, draw->texture_mask_y, draw->texture_offset_y);
+    if ((fu | fv) == 0u)
+        return sample_texture(vram, texture, wu0, wv0);
+
+    const int u1 = (u0 < u_max) ? (u0 + 1) : u0;
+    const int v1 = (v0 < v_max) ? (v0 + 1) : v0;
+    const unsigned wu1 = wrap_uv(u1, draw->texture_mask_x, draw->texture_offset_x);
+    const unsigned wv1 = wrap_uv(v1, draw->texture_mask_y, draw->texture_offset_y);
+
+    const uint16_t t00 = sample_texture(vram, texture, wu0, wv0);
+    const uint16_t t10 = sample_texture(vram, texture, wu1, wv0);
+    const uint16_t t01 = sample_texture(vram, texture, wu0, wv1);
+    const uint16_t t11 = sample_texture(vram, texture, wu1, wv1);
+
+    if (t00 == t10 && t00 == t01 && t00 == t11)
+        return t00;
+
+    const uint32_t inv_u = 256u - fu;
+    const uint32_t inv_v = 256u - fv;
+    const uint32_t weights[4] = {
+        (inv_u * inv_v) >> 8u,
+        (fu    * inv_v) >> 8u,
+        (inv_u * fv)    >> 8u,
+        (fu    * fv)    >> 8u,
+    };
+    const uint16_t texels[4] = {t00, t10, t01, t11};
+
+    uint32_t opaque_w = 0u, semi_w = 0u;
+    uint32_t r_sum = 0u, g_sum = 0u, b_sum = 0u;
+    for (int k = 0; k < 4; ++k) {
+        const uint16_t t = texels[k];
+        const uint32_t w = weights[k];
+        if (t != 0u && w != 0u) {
+            opaque_w += w;
+            if (t & VRAM_MASK_BIT)
+                semi_w += w;
+            r_sum += (uint32_t)(t & 31u) * w;
+            g_sum += (uint32_t)((t >> 5u) & 31u) * w;
+            b_sum += (uint32_t)((t >> 10u) & 31u) * w;
+        }
+    }
+    if (opaque_w < 128u)
+        return 0u;
+
+    const uint32_t half = opaque_w >> 1u;
+    uint32_t r = (r_sum + half) / opaque_w;
+    uint32_t g = (g_sum + half) / opaque_w;
+    uint32_t b = (b_sum + half) / opaque_w;
+    if (r > 31u) r = 31u;
+    if (g > 31u) g = 31u;
+    if (b > 31u) b = 31u;
+    uint16_t out = (uint16_t)(r | (g << 5u) | (b << 10u));
+    if (semi_w * 2u >= opaque_w)
+        out |= VRAM_MASK_BIT;
+    if (out == 0u)
+        out = 1u;
+    return out;
+}
+
 static uint16_t modulate(uint16_t texel, uint32_t rgb)
 {
     uint16_t color = texel & VRAM_MASK_BIT;
@@ -304,6 +382,12 @@ static void draw_triangle(PenyuHost *host, const Gp0Polygon *style, Gp0Vertex a,
     const int step_ec = a.y - b.y;
     const float inverse_area = 1.0f / (float)area;
     const bool need_bary = style->smooth || style->textured;
+    const bool bilinear_3d = host->config.bilinear_3d && style->textured;
+    const bool use_dither = style->dither && !host->config.disable_dither;
+    const int u_min = min_int(a.u, min_int(b.u, c.u));
+    const int u_max = max_int(a.u, max_int(b.u, c.u));
+    const int v_min = min_int(a.v, min_int(b.v, c.v));
+    const int v_max = max_int(a.v, max_int(b.v, c.v));
     const uint16_t flat_rgb555 = penyu_gpu_rgb555(a.rgb);
     uint16_t *vram = penyu_gpu_require_vram(host);
     for (int y = top; y < bottom; ++y) {
@@ -326,17 +410,23 @@ static void draw_triangle(PenyuHost *host, const Gp0Polygon *style, Gp0Vertex a,
                 const float wc = (float)ec * inverse_area;
                 const uint32_t rgb = style->smooth ? interpolate_rgb(a, b, c, wa, wb, wc) : a.rgb;
                 if (style->textured) {
-                    const unsigned u = wrap_uv((int)((float)a.u * wa + (float)b.u * wb + (float)c.u * wc),
-                                               draw.texture_mask_x, draw.texture_offset_x);
-                    const unsigned v = wrap_uv((int)((float)c.v * wc + (float)b.v * wb + (float)a.v * wa),
-                                               draw.texture_mask_y, draw.texture_offset_y);
-                    const uint16_t texel = sample_texture(vram, style->texture, u, v);
+                    const float uf = (float)a.u * wa + (float)b.u * wb + (float)c.u * wc;
+                    const float vf = (float)a.v * wa + (float)b.v * wb + (float)c.v * wc;
+                    uint16_t texel;
+                    if (bilinear_3d) {
+                        texel = sample_texture_bilinear(vram, style->texture, uf, vf,
+                                                        u_min, u_max, v_min, v_max, &draw);
+                    } else {
+                        const unsigned u = wrap_uv((int)uf, draw.texture_mask_x, draw.texture_offset_x);
+                        const unsigned v = wrap_uv((int)vf, draw.texture_mask_y, draw.texture_offset_y);
+                        texel = sample_texture(vram, style->texture, u, v);
+                    }
                     if (!texel)
                         continue;
                     semi &= (texel & VRAM_MASK_BIT) != 0;
                     color = style->raw ? texel : modulate(texel, rgb);
                 } else {
-                    color = dither_rgb555(rgb, style->dither ? dither_at(x, y) : 0);
+                    color = dither_rgb555(rgb, use_dither ? dither_at(x, y) : 0);
                 }
             } else {
                 color = flat_rgb555;

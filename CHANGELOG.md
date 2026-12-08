@@ -1,5 +1,9 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.11.0] — PKG `v01.11`
+- **Engine Perhalus Gambar & Tekstur HD (ala DuckStation)**: menambahkan modul `hmbtn_scaler.c` dengan **xBRZ 3× multithread** (4 thread `scePthread` di CPU Jaguar PS4, skala eksak `426×240 → 1278×720` + de-dither), **Bilinear 3D** pada `draw_triangle()` di `penyu_host_gp0.c` (dengan clamp batas UV segitiga untuk mencegah bleed atlas & alpha-safe), **Bilinear 720p** separable, serta mode **Asli (Nearest)**.
+- **Pilihan `FILTER GAMBAR` di Menu L3 + R3**: dapat diganti instan saat bermain (`< XBRZ 3X HD >`, `< BILINEAR 3D >`, `< BILINEAR >`, `< ASLI >`) dan tersimpan otomatis di `settings.cfg` (`filter=0..3`, default `XBRZ 3X HD`).
+
 ## [v1.10.0] — PKG `v01.10`
 - **Fix Download PKG GitHub Self-Updater di PS4**: beralih ke endpoint API asset (`api.github.com/repos/.../releases/assets/<id>` dengan header `Accept: application/octet-stream`, header respons hanya ~2 KB vs 5,7 KB pada URL web `github.com` yang melampaui batas header default `libSceHttp`), menaikkan `sceHttpSetResponseHeaderMaxSize` ke 32 KB + pool HTTP ke 256 KB + timeout baca 15 detik, dan menambah `fflush(log)` di semua jalur error `HMBTN UPD:`.
 
