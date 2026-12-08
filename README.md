@@ -1,10 +1,10 @@
-# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.08)
+# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.09)
 
 Launcher PS4 standalone untuk menjalankan port **Harvest Moon: Back to Nature (Si Penyu)** versi Windows x86-64 (**v2.0+ `hmgame.dll` + `.hmp`** maupun **v1.x `HarvestMoonBTN.exe`**) secara dinamis langsung di PS4 GoldHEN, tanpa perlu mengemas ulang PKG tiap kali ada update game dari Penyu.
 
 - **Title ID**: `HMBT00003`
 - **Content ID**: `UP0000-HMBT00003_00-HMBTNLAUNCHER001`
-- **Versi PKG Terbaru**: `v01.08` (GitHub Release `v1.8.0`)
+- **Versi PKG Terbaru**: `v01.09` (GitHub Release `v1.9.0`)
 - **Target Hardware**: PS4 / PS4 Pro dengan GoldHEN
 
 ---
@@ -45,18 +45,49 @@ Launcher PS4 standalone untuk menjalankan port **Harvest Moon: Back to Nature (S
 ### Langkah Instalasi
 
 1. **Install PKG Launcher di PS4**
-   - Salin `UP0000-HMBT00003_00-HMBTNLAUNCHER001.pkg` ke USB atau kirim lewat FTP ke `/data/pkg/`.
-   - Di PS4, buka **GoldHEN → Package Installer** lalu install PKG tersebut.
+   - Salin `UP0000-HMBT00003_00-HMBTNLAUNCHER001.pkg` ke root flashdisk USB (format **exFAT**) atau kirim lewat FTP ke `/data/pkg/`.
+   - Di PS4, buka **GoldHEN → Package Installer** lalu pilih PKG tersebut untuk di-install.
 
-2. **Siapkan Folder `/data/HMBTN_Launcher/` di PS4**
-   - Buat folder `/data/HMBTN_Launcher/disc/` lalu salin `disc.bin` ke dalamnya:
+2. **Siapkan Folder Data `/data/HMBTN_Launcher/` di PS4**
+   Kamu cukup menyiapkan folder berikut di PS4 (file lain seperti `cache/`, `states/`, `slot1.mcr`, `settings.cfg` akan dibuat otomatis oleh launcher):
+
+   - **Jika PS4 terhubung ke internet (Minimal, paling praktis)**:
      ```text
-     /data/HMBTN_Launcher/disc/disc.bin
+     /data/HMBTN_Launcher/
+     └── disc/
+         └── disc.bin        <-- Wajib siapkan sendiri (PS1 USA SLUS-01115)
      ```
-   - **Jika PS4 terhubung ke internet (Cara Otomatis)**: langsung jalankan **Harvest Moon: BTN Launcher** di PS4 — launcher akan otomatis mengunduh `hmgame.dll` dan `patch_id.hmp` terbaru dari server Penyu, memverifikasi SHA-256, lalu membangun cache patch secara otomatis.
-   - **Jika PS4 offline (Cara Manual / PC Updater)**: jalankan `HMBTN_Updater.bat` di Windows untuk mengunduh `hmgame.dll`, `patch_id.hmp`, dan `patch_en.hmp`, lalu salin (atau kirim via FTP) ke `/data/HMBTN_Launcher/`.
+     *(Saat launcher dibuka, `hmgame.dll` dan `patch_id.hmp` akan otomatis diunduh dari server Penyu dan diverifikasi SHA-256.)*
+
+   - **Jika PS4 offline (Tanpa internet di PS4)**:
+     Jalankan `HMBTN_Updater.bat` di Windows untuk mengunduh `hmgame.dll`, `patch_id.hmp`, dan (opsional) `patch_en.hmp`, lalu susun seperti ini:
+     ```text
+     /data/HMBTN_Launcher/
+     ├── hmgame.dll          <-- Hasil unduhan HMBTN_Updater.bat
+     ├── patch_id.hmp        <-- Hasil unduhan HMBTN_Updater.bat (Bahasa Indonesia)
+     ├── patch_en.hmp        <-- Opsional (Bahasa Inggris)
+     └── disc/
+         └── disc.bin        <-- Disc PS1 USA original (SLUS-01115)
+     ```
+
+   Pilih salah satu cara menyalin folder `HMBTN_Launcher` ke `/data/` di PS4:
+
+   - **Cara A — Lewat FTP (FileZilla + GoldHEN FTP)**
+     1. Di PS4, buka **GoldHEN → Server Settings → Enable FTP Server** (catat IP PS4 yang tampil, misal `10.0.0.90` port `2121`).
+     2. Di PC, buka **FileZilla**: isi **Host** = IP PS4, **Port** = `2121` (Username & Password biarkan kosong), lalu klik **Quickconnect**.
+     3. Di panel kanan (PS4), masuk ke folder `/data/`.
+     4. Drag-and-drop folder `HMBTN_Launcher` dari PC ke dalam `/data/` sehingga hasilnya menjadi `/data/HMBTN_Launcher/disc/disc.bin` (dan file `.dll`/`.hmp` di `/data/HMBTN_Launcher/` jika offline).
+     5. *(Alternatif cepat untuk file v2.0)*: cukup pakai `HMBTN_Updater.bat` → masukkan IP PS4 → klik kirim ke PS4 lewat FTP.
+
+   - **Cara B — Lewat Flashdisk USB (exFAT) + PS4-Xplorer**
+     1. Di PC, siapkan folder `HMBTN_Launcher` beserta isinya di root flashdisk USB (format **exFAT**).
+     2. Colok flashdisk ke PS4, lalu buka aplikasi **PS4-Xplorer**.
+     3. Tekan **R1** (atau masuk ke `/mnt/usb0/`) → arahkan ke folder `HMBTN_Launcher` → tekan **Segitiga** → pilih **Copy**.
+     4. Masuk ke `/data/` → tekan **Segitiga** → pilih **Paste** dan tunggu hingga selesai.
+     5. Pastikan path akhirnya persis `/data/HMBTN_Launcher/disc/disc.bin` (perhatikan huruf besar/kecil: `HMBTN_Launcher`, `disc`, `disc.bin`).
 
 3. **Jalankan Game**
+   - Buka **Harvest Moon: BTN Launcher** dari XMB PS4.
    - Pada boot pertama (atau setiap kali `.hmp` berubah), launcher akan membangun cache aset di `/data/HMBTN_Launcher/cache/` (muncul progress bar `0%–100%` sekali saja).
    - Mulai boot ke-2 dan seterusnya, cache langsung `HIT` dan game langsung terbuka tanpa progress bar.
 

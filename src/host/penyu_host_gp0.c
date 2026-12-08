@@ -477,6 +477,39 @@ static size_t line_words(unsigned op, const uint8_t *bytes, size_t available)
     return words;
 }
 
+static void upload_vram_rect(PenyuHost *host, const uint8_t *bytes, size_t words)
+{
+    if (words < 3)
+        return;
+    const uint32_t xy = read_word(bytes + 4);
+    const uint32_t wh = read_word(bytes + 8);
+    const unsigned dst_x = xy & VRAM_X_MASK;
+    const unsigned dst_y = (xy >> 16) & VRAM_Y_MASK;
+    const unsigned width = wh & 0xffffu;
+    const unsigned height = (wh >> 16) & 0xffffu;
+    if (width == 0 || height == 0)
+        return;
+
+    const uint64_t total_pixels = (uint64_t)width * (uint64_t)height;
+    const uint64_t avail_pixels = (uint64_t)(words - 3) * 2u;
+    const uint64_t count = total_pixels < avail_pixels ? total_pixels : avail_pixels;
+    uint16_t *vram = penyu_gpu_require_vram(host);
+    const uint8_t *src = bytes + 12;
+
+    unsigned col = 0;
+    unsigned row = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        const uint16_t pixel = read_u16_le(src + i * 2u);
+        const unsigned vx = (dst_x + col) & VRAM_X_MASK;
+        const unsigned vy = (dst_y + row) & VRAM_Y_MASK;
+        vram[(size_t)vy * PENYU_VRAM_WIDTH + vx] = pixel;
+        if (++col == width) {
+            col = 0;
+            ++row;
+        }
+    }
+}
+
 static size_t command_words(unsigned opcode, const uint8_t *bytes, size_t available)
 {
     if (opcode <= 1 || (opcode >= 0xe1 && opcode <= 0xe6))
@@ -493,13 +526,29 @@ static size_t command_words(unsigned opcode, const uint8_t *bytes, size_t availa
         return 2 + ((opcode >> 2) & 1) + ((opcode & 0x18) == 0);
     if (opcode >= 0x80 && opcode <= 0x9f)
         return 4;
+    if (opcode >= 0xa0 && opcode <= 0xbf) {
+        if (available < 3)
+            return available;
+        const uint32_t wh = read_word(bytes + 8);
+        const uint64_t width = wh & 0xffffu;
+        const uint64_t height = (wh >> 16) & 0xffffu;
+        const uint64_t data_words = (width * height + 1u) / 2u;
+        const uint64_t total = 3u + data_words;
+        return total > available ? available : (size_t)total;
+    }
+    if (opcode >= 0xc0 && opcode <= 0xdf)
+        return available < 3 ? available : 3;
     return 0;
 }
 
 static void execute_command(PenyuHost *host, const uint8_t *bytes, uint32_t word, unsigned op, size_t words)
 {
-    if (op >= 0xe1) {
+    if (op >= 0xe1 && op <= 0xe6) {
         set_draw_state(host, op, word);
+    } else if (op >= 0xc0 && op <= 0xdf) {
+        /* Copy Rectangle (VRAM -> CPU) header in GP0 stream; ignored like Penyu host. */
+    } else if (op >= 0xa0 && op <= 0xbf) {
+        upload_vram_rect(host, bytes, words);
     } else if (op >= 0x80) {
         penyu_gpu_copy_vram(host, read_word(bytes + 4), read_word(bytes + 8), read_word(bytes + 12));
     } else if (op >= 0x60) {
@@ -519,18 +568,26 @@ static void execute_command(PenyuHost *host, const uint8_t *bytes, uint32_t word
 
 static void process_packet(PenyuHost *host, const uint8_t *bytes, size_t count, bool execute)
 {
+    static uint64_t seen_unknown[4] = {0};
     for (size_t offset = 0; offset < count;) {
         const uint8_t *command = bytes + offset * 4;
         const uint32_t word = read_word(command);
         const unsigned op = word >> 24;
         const size_t words = command_words(op, command, count - offset);
         if (!words) {
-            if (host->diagnostics)
-                fprintf(host->diagnostics, "Unsupported GP0 opcode 0x%02x\n", op);
-            wasm_rt_trap(WASM_RT_TRAP_UNREACHABLE);
+            const uint64_t bit = UINT64_C(1) << (op & 63u);
+            if (execute && (seen_unknown[op >> 6] & bit) == 0u) {
+                seen_unknown[op >> 6] |= bit;
+                if (host->diagnostics) {
+                    fprintf(host->diagnostics, "HMBTN gpu: ignoring GP0 opcode 0x%02x (word=0x%08x)\n", op, word);
+                    fflush(host->diagnostics);
+                }
+            }
+            offset += 1;
+            continue;
         }
         if (words > count - offset)
-            wasm_rt_trap(WASM_RT_TRAP_OOB);
+            return;
         if (execute)
             execute_command(host, command, word, op, words);
         offset += words;

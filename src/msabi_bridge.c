@@ -261,6 +261,13 @@ static __attribute__((ms_abi)) void *bridge_emutls_get_address(void *descriptor)
 
 static __attribute__((ms_abi)) void bridge_w2c_note_mismatch(uint32_t idx, uint32_t got, uint32_t expected)
 {
+    static uint64_t seen_idx[16] = {0};
+    if (idx < 1024u) {
+        const uint64_t bit = UINT64_C(1) << (idx & 63u);
+        if ((seen_idx[idx >> 6] & bit) != 0u)
+            return;
+        seen_idx[idx >> 6] |= bit;
+    }
     if (g_bridge_log) {
         fprintf(g_bridge_log, "HMBTN bridge: indirect call mismatch idx=%u got=%u expected=%u\n",
                 idx, got, expected);

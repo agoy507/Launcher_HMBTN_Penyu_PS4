@@ -1,5 +1,9 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.9.0] — PKG `v01.09`
+- **Fix Crash `TRAP=5` (`Unsupported GP0 opcode 0xa0`)**: mengimplementasikan GP0 `0xa0..0xbf` (Copy Rectangle CPU → VRAM) dan `0xc0..0xdf` di `penyu_host_gp0.c`, serta menyamakan penanganan opcode tak dikenal dengan host Penyu asli (log sekali & lewati 1 word, tidak lagi mematikan guest).
+- **Optimasi Performa / FPS**: mendeduplikasi log `bridge_w2c_note_mismatch` per index agar tidak melakukan ratusan kali `fflush()` ke HDD PS4 saat gameplay.
+
 ## [v1.8.0] — PKG `v01.08`
 - **Perbaikan Label Cheat**: mencocokkan seluruh 8 label cheat di menu **L3 + R3** dengan tabel bitmask asli `hmgame.dll` (`0x736200`), memperbaiki `0x0002` (*Exp Alat Penuh 100%*), `0x0400` (*Hati Bachelorette Penuh*), dan `0x1000` (*Hati Kurcaci Penuh*).
 - **Ganti Bahasa Game (`ID` / `EN`) di Menu L3 + R3**: menambahkan opsi `BAHASA GAME` (`< INDONESIA >` / `< ENGLISH >`) yang langsung menulis `variant=id/en` ke `settings.cfg` dan menampilkan notifikasi toast restart.
