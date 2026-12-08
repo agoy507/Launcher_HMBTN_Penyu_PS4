@@ -1136,8 +1136,17 @@ static void build_frame_buffer(PenyuLauncherVideo *video, PenyuDisplayEnv displa
 static SDL_Rect choose_dest_rect(const PenyuLauncherVideo *video, int out_w, int out_h,
                                  int src_w, int src_h) {
     const SDL_Rect full = {0, 0, out_w, out_h};
+    if (video->status_frame_active) {
+        return full;
+    }
     if (video->screen_mode == SCREEN_NORMAL_4_3) {
-        return fit_rectangle(full, src_w, src_h);
+        return fit_rectangle(full, 4, 3);
+    }
+    /* Keep true 16:9 widescreen frames (426x240 / 852x480 / 1278x720) full-screen,
+       and preserve 4:3 aspect ratio (centered pillarbox, zero stretch) on 2D/4:3 screens
+       such as Map Mineral Town, title screen, menus, and FMVs. */
+    if (src_w > 0 && src_h > 0 && (int64_t)src_w * 9 < (int64_t)src_h * 15) {
+        return fit_rectangle(full, 4, 3);
     }
     return full;
 }
@@ -1202,6 +1211,18 @@ static void crisp_1_5x_hrow(const uint32_t *src, int src_w, uint32_t *dst, int d
         dst[1279] = src[851];
         return;
     }
+    if (src_w == 640 && dst_w == 960) {
+        uint32_t *out = dst;
+        for (int sx = 0; sx < 640; sx += 2) {
+            const uint32_t a = src[sx];
+            const uint32_t b = src[sx + 1];
+            out[0] = a;
+            out[1] = avg50_px(a, b, a_mask);
+            out[2] = b;
+            out += 3;
+        }
+        return;
+    }
     if (src_w * 2 == dst_w) {
         for (int sx = 0; sx < src_w; ++sx) {
             const uint32_t p = src[sx];
@@ -1252,6 +1273,14 @@ typedef struct {
 
 static void blit_hd3x_rows(void *ctx_ptr, int dy_begin, int dy_end) {
     const HdBlitJob *j = (const HdBlitJob *)ctx_ptr;
+    if (j->src_w == j->dest_w) {
+        const size_t row_bytes = (size_t)j->dest_w * sizeof(uint32_t);
+        for (int dy = dy_begin; dy < dy_end; ++dy) {
+            const uint32_t *srow = j->frame_buf + (size_t)dy * (size_t)j->src_w;
+            memcpy(j->fb + (size_t)(j->dest_y + dy) * vout_width + j->dest_x, srow, row_bytes);
+        }
+        return;
+    }
     uint32_t local_row[vout_width];
     const size_t row_bytes = (size_t)vout_width * sizeof(uint32_t);
     for (int dy = dy_begin; dy < dy_end; ++dy) {
@@ -1301,6 +1330,18 @@ static void direct_blit_hd3x_rows(void *ctx_ptr, int dy_begin, int dy_end) {
     const HdDirectBlitJob *j = (const HdDirectBlitJob *)ctx_ptr;
     const uint32_t *lut = j->lut;
     uint32_t local_row[vout_width];
+    if (j->src_w == j->dest_w) {
+        const size_t row_bytes = (size_t)j->dest_w * sizeof(uint32_t);
+        for (int dy = dy_begin; dy < dy_end; ++dy) {
+            const unsigned int sy = (unsigned int)(j->base_y + dy) % j->bank_h;
+            const uint16_t *srow = j->hd_vram + (size_t)sy * (size_t)j->hd_stride + j->x_off;
+            for (int hx = 0; hx < j->src_w; ++hx) {
+                local_row[hx] = lut[srow[hx] & 0x7fffu];
+            }
+            memcpy(j->fb + (size_t)(j->dest_y + dy) * vout_width + j->dest_x, local_row, row_bytes);
+        }
+        return;
+    }
     const size_t row_bytes = (size_t)vout_width * sizeof(uint32_t);
     for (int dy = dy_begin; dy < dy_end; ++dy) {
         const unsigned int sy = (unsigned int)(j->base_y + dy) % j->bank_h;
@@ -1360,14 +1401,14 @@ static bool try_direct_hd_vout_present(PenyuLauncherVideo *video, PenyuDisplayEn
     const int hd_stride = (320 + margin * 2) * hd_s;
     const int src_w = wide ? hd_stride : (320 * hd_s);
     const int src_h = 240 * hd_s;
-    if (hd_s == 3 && src_w != 1278) {
+    if (hd_s == 3 && src_w != 1278 && src_w != 960) {
         return false;
     }
     if (hd_s == 2 && src_w > 852) {
         return false;
     }
     const SDL_Rect dest = choose_dest_rect(video, vout_width, vout_height, src_w, src_h);
-    if (dest.w != 1280 || dest.h != 720) {
+    if (dest.h != 720 || (dest.w != 1280 && dest.w != 960)) {
         return false;
     }
 
@@ -1378,6 +1419,20 @@ static bool try_direct_hd_vout_present(PenyuLauncherVideo *video, PenyuDisplayEn
     }
     const int buf_idx = video->vout_curr;
     uint32_t *fb = video->vout_buffers[buf_idx];
+    const uint8_t bit = (uint8_t)(1u << buf_idx);
+    if (!video->last_dest_valid ||
+        video->last_dest.x != dest.x || video->last_dest.y != dest.y ||
+        video->last_dest.w != dest.w || video->last_dest.h != dest.h) {
+        video->vout_clear_mask = (uint8_t)((1u << vout_buffer_count) - 1u);
+        video->last_dest = dest;
+        video->last_dest_valid = true;
+    }
+    if ((video->vout_clear_mask & bit) != 0u) {
+        if (dest.x > 0 || dest.y > 0 || dest.w < vout_width || dest.h < vout_height) {
+            memset(fb, 0, (size_t)vout_width * (size_t)vout_height * sizeof(uint32_t));
+        }
+        video->vout_clear_mask &= (uint8_t)~bit;
+    }
     HdDirectBlitJob job = {
         .hd_vram = video->host->hd_vram,
         .lut = video->rgb555_lut,
@@ -1440,8 +1495,8 @@ static bool blit_to_vout(PenyuLauncherVideo *video, int src_w, int src_h) {
     bool blitted = false;
 
     if (!video->status_frame_active) {
-        if (src_w == 1278 && src_h == 720 && dest.w == 1280 && dest.h == 720) {
-            /* HD 3x exact native 720p 6-core parallel direct copy + 1px edge pad. */
+        if ((((src_w == 1278 && dest.w == 1280) || src_w == dest.w) && src_h == 720 && dest.h == 720)) {
+            /* HD 3x native 720p 6-core parallel direct copy (1278->1280 widescreen or 960->960 4:3). */
             HdBlitJob job = {
                 .frame_buf = video->frame_buf, .fb = fb,
                 .src_w = src_w, .dest_x = dest.x, .dest_y = dest.y,

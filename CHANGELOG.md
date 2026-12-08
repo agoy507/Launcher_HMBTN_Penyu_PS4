@@ -1,5 +1,9 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.15.5] — Fix Aspect Ratio Layar 2D/4:3 (Map, Title, Menu) (`hmbtn_core.elf`)
+- **Bebas Stretch di Layar 2D/4:3**: `choose_dest_rect()` kini hanya memenuhi layar 16:9 penuh pada frame widescreen 3D asli (`426×240` / `852×480` / `1278×720`), dan menjaga rasio asli **4:3 terpusat (`960×720` di `x=160` dengan pillarbox hitam)** untuk layar 2D seperti *Map Mineral Town*, layar judul, dan FMV agar teks/ikon tidak lagi tertarik lebar.
+- **Blit 6-Core Paralel 1:1 & Crisp 1.5× untuk Layar 4:3**: menambahkan fast path 6-core langsung `960×720 → 960×720` (`3X HD`) dan Crisp 1.5× eksak `640×480 → 960×720` (`2X HD`) di `try_direct_hd_vout_present()` maupun `blit_to_vout()`, memangkas waktu blit layar Map dari `15.3 ms` menjadi ~1–2 ms.
+
 ## [v1.15.4] — Fix Crash Muat State (`hmbtn_core.elf`)
 - **Fix Crash `CE-34878-0` saat Muat State (`hmbtn_savestate.c`)**: `hmbtn_savestate_load_now()` sebelumnya menimpa `host->spu->sequence_context` dengan alamat pointer `PenyuHost*` mentah dari sesi/versi lama di file `.hst`, sehingga tick audio berikutnya langsung segfault ketika `hmbtn_core.elf` dimuat di alamat `mmap` baru. Kini `sequence_context` otomatis di-rebind ke alamat `host` aktif (file `slot1..5.hst` lama di HDD tetap 100% kompatibel) dan `penyu_gpu_sync_hd_from_wide()` dipanggil langsung saat load agar tampilan HD ikut sinkron instan.
 
