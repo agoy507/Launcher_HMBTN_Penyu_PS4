@@ -1,5 +1,9 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.15.2] — Fix Hot-Update Core Symbol Loading (`hmbtn_core.elf`)
+- **Fix Hot-Update Core di Bootstrapper `v01.15`**: menghapus kode installer PKG lama (`ps4_try_bgft_install_pkg`) beserta 9 simbol PRX internal (`sceAppInstUtil*` / `sceBgft*`) yang tidak dimuat PS4 di userland sandbox (bernilai `NULL` saat boot sehingga memicu fallback ke `v1.15.0`). Seluruh 168 simbol dinamis `hmbtn_core.elf` kini hanya berasal dari modul standar yang aktif saat boot dan langsung termuat di bootstrapper `v01.15` tanpa install PKG ulang.
+- **Guard ABI Otomatis di `build_ps4.py`**: menambahkan pengecekan otomatis yang menolak build jika simbol `sceAppInstUtil*` atau `sceBgft*` masuk lagi ke `hmbtn_core.elf`.
+
 ## [v1.15.1] — Hot-Update Core `hmbtn_core.elf` (+ PKG `v01.15`)
 - **Fused 1-Pass Direct HD Blit (`hd_vram → framebuffer 1280×720`)**: saat gameplay normal tanpa overlay/menu aktif, presentasi `2X HD` dan `3X HD` langsung mengonversi RGB555 dan mem-blit ke framebuffer PS4 dalam 1 pass paralel 6-core tanpa menulis buffer perantara `frame_buf` (menghilangkan ~7.4 MB lalu-lintas memori dan 1 barrier per frame).
 - **Optimasi Rasterizer GP0 + Telemetri Per Fase**: memindahkan culling band-Y sebelum setup poligon (`edge()`), menggabungkan validasi & perekaman Ordering Table (OT) menjadi 1 pass, dan menambah log mikrodetik per fase (`ot=X.Xms/N blit=X.Xms thr=N res=R tex=T`) setiap 5 detik di `launcher.log`.

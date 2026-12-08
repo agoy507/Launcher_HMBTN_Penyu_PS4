@@ -163,6 +163,12 @@ def main() -> int:
     ]
     if missing_syms:
         raise RuntimeError(f"hmbtn_core.elf imports symbols missing from boot_main.c: {missing_syms}")
+    forbidden_prefixes = ("sceAppInstUtil", "sceBgft")
+    forbidden_syms = [s for s in undef_syms if s.startswith(forbidden_prefixes)]
+    if forbidden_syms:
+        raise RuntimeError(
+            f"hmbtn_core.elf imports unloaded internal PRX symbols (resolve to NULL on PS4): {forbidden_syms}"
+        )
     core_sha = hashlib.sha256(core_elf_path.read_bytes()).hexdigest()
     print(f"CORE_ELF_OK: {core_elf_path} ({core_elf_path.stat().st_size:,} bytes, {len(undef_syms)} host syms verified, SHA-256: {core_sha})")
 

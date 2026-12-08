@@ -9,13 +9,10 @@
 #include <sys/stat.h>
 
 #ifdef HMBTN_PS4
-#include <orbis/AppInstUtil.h>
-#include <orbis/Bgft.h>
 #include <orbis/Http.h>
 #include <orbis/Net.h>
 #include <orbis/Ssl.h>
 #include <orbis/Sysmodule.h>
-#include <orbis/UserService.h>
 #endif
 
 /* ---- Self-contained FIPS 180-4 SHA-256 ---- */
@@ -1471,88 +1468,6 @@ bool hmbtn_ota_check_github_release_ps4(const char *current_tag,
     return found_newer;
 }
 
-static bool ps4_try_bgft_install_pkg(const char *pkg_path, uint64_t pkg_size, FILE *log)
-{
-    if (!pkg_path || pkg_size == 0u || pkg_size > UINT32_MAX)
-        return false;
-
-    const int32_t m_inst = (int32_t)sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_APP_INST_UTIL);
-    const int32_t m_bgft = (int32_t)sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_BGFT);
-    if (m_inst < 0 || m_bgft < 0) {
-        if (log) fprintf(log, "HMBTN UPD: sysmodule load failed (inst=0x%08x bgft=0x%08x)\n",
-                         (unsigned)m_inst, (unsigned)m_bgft);
-        return false;
-    }
-
-    const int32_t rc_inst_init = sceAppInstUtilInitialize();
-    if (log) fprintf(log, "HMBTN UPD: sceAppInstUtilInitialize -> 0x%08x\n", (unsigned)rc_inst_init);
-    if (rc_inst_init < 0)
-        return false;
-
-    const size_t bgft_heap_size = 1024u * 1024u;
-    void *bgft_heap = malloc(bgft_heap_size);
-    if (!bgft_heap) {
-        sceAppInstUtilTerminate();
-        return false;
-    }
-    OrbisBgftInitParams init_params = { .heap = bgft_heap, .heapSize = bgft_heap_size };
-    const int32_t rc_bgft_init = sceBgftServiceIntInit(&init_params);
-    if (log) fprintf(log, "HMBTN UPD: sceBgftServiceIntInit -> 0x%08x\n", (unsigned)rc_bgft_init);
-    if (rc_bgft_init < 0) {
-        free(bgft_heap);
-        sceAppInstUtilTerminate();
-        return false;
-    }
-
-    const int32_t rc_prep = sceAppInstUtilAppPrepareOverwritePkg(pkg_path);
-    if (log) fprintf(log, "HMBTN UPD: PrepareOverwritePkg -> 0x%08x\n", (unsigned)rc_prep);
-
-    int32_t user_id = 0;
-    if (sceUserServiceGetInitialUser(&user_id) < 0)
-        user_id = -1;
-    int32_t slot = 0;
-    if (sceAppInstUtilGetPrimaryAppSlot(HMBTN_PKG_TITLE_ID, &slot) < 0 || slot < 0)
-        slot = 0;
-
-    OrbisBgftDownloadParamEx params_ex;
-    memset(&params_ex, 0, sizeof params_ex);
-    params_ex.params.userId = user_id;
-    params_ex.params.entitlementType = 5;
-    params_ex.params.id = HMBTN_PKG_CONTENT_ID;
-    params_ex.params.contentUrl = pkg_path;
-    params_ex.params.contentName = "Harvest Moon: BTN Launcher";
-    params_ex.params.iconPath = "";
-    params_ex.params.option = ORBIS_BGFT_TASK_OPT_DISABLE_CDN_QUERY_PARAM;
-    params_ex.params.packageType = "PSGD";
-    params_ex.params.packageSubType = "";
-    params_ex.params.packageSize = (uint32_t)pkg_size;
-    params_ex.slot = (uint32_t)slot;
-
-    OrbisBgftTaskId task_id = -1;
-    int32_t rc_reg = sceBgftServiceIntDownloadRegisterTaskByStorageEx(&params_ex, &task_id);
-    if (log) fprintf(log, "HMBTN UPD: RegisterTaskByStorageEx -> 0x%08x (task=%d)\n",
-                     (unsigned)rc_reg, task_id);
-    if (rc_reg < 0 || task_id < 0) {
-        task_id = -1;
-        rc_reg = sceBgftServiceIntDebugDownloadRegisterPkg(&params_ex.params, &task_id);
-        if (log) fprintf(log, "HMBTN UPD: DebugDownloadRegisterPkg -> 0x%08x (task=%d)\n",
-                         (unsigned)rc_reg, task_id);
-    }
-
-    bool started = false;
-    if (rc_reg >= 0 && task_id >= 0) {
-        const int32_t rc_start = sceBgftServiceIntDownloadStartTask(task_id);
-        if (log) fprintf(log, "HMBTN UPD: StartTask(%d) -> 0x%08x\n", task_id, (unsigned)rc_start);
-        started = (rc_start >= 0);
-    }
-
-    sceBgftServiceIntTerm();
-    free(bgft_heap);
-    sceAppInstUtilTerminate();
-    if (log) fflush(log);
-    return started;
-}
-
 HmbtnSelfUpdateResult hmbtn_ota_download_and_install_pkg_ps4(const HmbtnGithubRelease *release,
                                                              HmbtnOtaProgressFn progress,
                                                              HmbtnOtaCancelFn is_cancelled,
@@ -1705,11 +1620,8 @@ HmbtnSelfUpdateResult hmbtn_ota_download_and_install_pkg_ps4(const HmbtnGithubRe
         fflush(log);
     }
 
-    if (progress)
-        progress(cb_ctx, "STARTING PS4 PKG INSTALLER...", "PLEASE WAIT...", 100);
-
-    if (ps4_try_bgft_install_pkg(dest_path, downloaded, log))
-        return HMBTN_SELFUPDATE_BGFT_STARTED;
+    /* PS4 userland sandbox blocks libSceAppInstUtil/libSceBgft (0x80020008);
+     * save verified PKG to /data/pkg/ for GoldHEN Package Installer instead. */
     return HMBTN_SELFUPDATE_SAVED_TO_DATA_PKG;
 }
 
