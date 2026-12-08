@@ -30,6 +30,36 @@ uint16_t *penyu_gpu_require_vram(PenyuHost *host)
     return host->vram;
 }
 
+void penyu_gpu_sync_hd_from_wide(PenyuHost *host)
+{
+    if (!host)
+        return;
+    const int s = penyu_gpu_hd_scale(host);
+    if (s <= 1)
+        return;
+    const int margin = penyu_gpu_wide_margin(host);
+    const int wide_width = 320 + margin * 2;
+    const int hd_width = wide_width * s;
+    const uint16_t *vram = host->vram;
+    const uint16_t *wide = host->wide_vram;
+    if (!vram)
+        return;
+    for (int y = 0; y < PENYU_VRAM_BANK_HEIGHT; ++y) {
+        const uint16_t *src = (margin > 0 && wide)
+            ? (wide + (size_t)y * (size_t)wide_width)
+            : (vram + (size_t)y * PENYU_VRAM_WIDTH);
+        uint16_t *dst_base = host->hd_vram + (size_t)(y * s) * (size_t)hd_width;
+        for (int x = 0; x < wide_width; ++x) {
+            const uint16_t px = src[x];
+            for (int sx = 0; sx < s; ++sx)
+                dst_base[x * s + sx] = px;
+        }
+        for (int sy = 1; sy < s; ++sy)
+            memcpy(dst_base + (size_t)sy * (size_t)hd_width, dst_base,
+                   (size_t)hd_width * sizeof(uint16_t));
+    }
+}
+
 void penyu_gpu_fill_base(PenyuHost *host, int x, int y, unsigned width, unsigned height, uint16_t color)
 {
     if (width == 0 || height == 0)
@@ -37,20 +67,38 @@ void penyu_gpu_fill_base(PenyuHost *host, int x, int y, unsigned width, unsigned
     uint16_t *vram = penyu_gpu_require_vram(host);
     const int margin = penyu_gpu_wide_margin(host);
     const int wide_width = 320 + margin * 2;
+    const int s = penyu_gpu_hd_scale(host);
+    const int hd_width = wide_width * s;
     const bool full_wide = margin > 0 && ((unsigned)x & VRAM_X_MASK) == 0 && width == 320;
     for (unsigned row = 0; row < height; ++row) {
         const unsigned wrapped_y = ((unsigned)y + row) & VRAM_Y_MASK;
         uint16_t *line = vram + wrapped_y * PENYU_VRAM_WIDTH;
         uint16_t *wide_line = margin > 0 ? host->wide_vram + (size_t)wrapped_y * (size_t)wide_width : NULL;
+        uint16_t *hd_base = s > 1 ? host->hd_vram + (size_t)(wrapped_y * (unsigned)s) * (size_t)hd_width : NULL;
         for (unsigned column = 0; column < width; ++column) {
             const unsigned vx = ((unsigned)x + column) & VRAM_X_MASK;
             line[vx] = color;
             if (wide_line && !full_wide && vx < 320)
                 wide_line[vx + (unsigned)margin] = color;
+            if (hd_base && !full_wide && vx < 320) {
+                const int hx = ((int)vx + margin) * s;
+                for (int sy = 0; sy < s; ++sy) {
+                    uint16_t *hl = hd_base + (size_t)sy * (size_t)hd_width + hx;
+                    for (int sx = 0; sx < s; ++sx)
+                        hl[sx] = color;
+                }
+            }
         }
         if (wide_line && full_wide) {
             for (int column = 0; column < wide_width; ++column)
                 wide_line[column] = color;
+        }
+        if (hd_base && full_wide) {
+            for (int column = 0; column < hd_width; ++column)
+                hd_base[column] = color;
+            for (int sy = 1; sy < s; ++sy)
+                memcpy(hd_base + (size_t)sy * (size_t)hd_width, hd_base,
+                       (size_t)hd_width * sizeof(uint16_t));
         }
     }
 }
@@ -93,12 +141,19 @@ void w2c_host_gpu_load_image(uint64_t context, uint32_t rect_offset, uint32_t pi
     const unsigned x = (unsigned)rect.x & VRAM_X_MASK;
 
     /* The upload wraps within the bank selected by the initial Y coordinate. */
-    const int margin = ((unsigned)rect.y & VRAM_BANK_MASK) == 0 ? penyu_gpu_wide_margin(host) : 0;
+    const bool bank0 = ((unsigned)rect.y & VRAM_BANK_MASK) == 0;
+    const int margin = bank0 ? penyu_gpu_wide_margin(host) : 0;
     const int wide_width = 320 + margin * 2;
+    const int s = bank0 ? penyu_gpu_hd_scale(host) : 1;
+    const int hd_width = wide_width * s;
     for (int row = 0; row < rect.height; ++row) {
         uint16_t *line = vram + bank_row(rect.y, row);
+        const unsigned wy = ((unsigned)(rect.y + row)) & VRAM_Y_MASK;
         uint16_t *wide_line = margin > 0
-            ? host->wide_vram + (size_t)(((unsigned)(rect.y + row)) & VRAM_Y_MASK) * (size_t)wide_width
+            ? host->wide_vram + (size_t)wy * (size_t)wide_width
+            : NULL;
+        uint16_t *hd_base = s > 1
+            ? host->hd_vram + (size_t)(wy * (unsigned)s) * (size_t)hd_width
             : NULL;
         for (int column = 0; column < rect.width; ++column) {
             const uint16_t pixel = read_u16_le(source);
@@ -106,6 +161,14 @@ void w2c_host_gpu_load_image(uint64_t context, uint32_t rect_offset, uint32_t pi
             line[vx] = pixel;
             if (wide_line && vx < 320)
                 wide_line[vx + (unsigned)margin] = pixel;
+            if (hd_base && vx < 320) {
+                const int hx = ((int)vx + margin) * s;
+                for (int sy = 0; sy < s; ++sy) {
+                    uint16_t *hl = hd_base + (size_t)sy * (size_t)hd_width + hx;
+                    for (int sx = 0; sx < s; ++sx)
+                        hl[sx] = pixel;
+                }
+            }
             source += 2;
         }
     }
@@ -156,9 +219,12 @@ void penyu_gpu_copy_vram(PenyuHost *host, uint32_t source, uint32_t destination,
     const uint16_t force_mask = host->vram_force_mask_bit ? VRAM_MASK_BIT : 0;
     const int margin = penyu_gpu_wide_margin(host);
     const int wide_width = 320 + margin * 2;
+    const int s = penyu_gpu_hd_scale(host);
+    const int hd_width = wide_width * s;
     const bool full_wide_copy = margin > 0 && sx == 0 && dx == 0 && width == 320;
     uint16_t snapshot[PENYU_VRAM_WIDTH];
     uint16_t wide_snapshot[PENYU_WIDE_WIDTH];
+    uint16_t hd_snapshot[PENYU_HD_MAX_WIDTH];
 
     /* Snapshot each row, since writes may overlap later source rows. */
     for (unsigned row = 0; row < height; ++row) {
@@ -198,6 +264,52 @@ void penyu_gpu_copy_vram(PenyuHost *host, uint32_t source, uint32_t destination,
                         uint16_t *pixel = wide_to + vx + (unsigned)margin;
                         if (!host->vram_skip_masked || (*pixel & VRAM_MASK_BIT) == 0)
                             *pixel = snapshot[column] | force_mask;
+                    }
+                }
+            }
+        }
+        if (s > 1) {
+            if (full_wide_copy) {
+                for (int sy_sub = 0; sy_sub < s; ++sy_sub) {
+                    const uint16_t *hd_from = host->hd_vram + (size_t)(src_y * (unsigned)s + (unsigned)sy_sub) * (size_t)hd_width;
+                    uint16_t *hd_to = host->hd_vram + (size_t)(dst_y * (unsigned)s + (unsigned)sy_sub) * (size_t)hd_width;
+                    memcpy(hd_snapshot, hd_from, (size_t)hd_width * sizeof(*hd_snapshot));
+                    if (!host->vram_skip_masked && !force_mask) {
+                        memcpy(hd_to, hd_snapshot, (size_t)hd_width * sizeof(*hd_snapshot));
+                    } else {
+                        for (int col = 0; col < hd_width; ++col) {
+                            if (!host->vram_skip_masked || (hd_to[col] & VRAM_MASK_BIT) == 0)
+                                hd_to[col] = hd_snapshot[col] | force_mask;
+                        }
+                    }
+                }
+            } else {
+                for (int sy_sub = 0; sy_sub < s; ++sy_sub) {
+                    const uint16_t *hd_from = host->hd_vram + (size_t)(src_y * (unsigned)s + (unsigned)sy_sub) * (size_t)hd_width;
+                    uint16_t *hd_to = host->hd_vram + (size_t)(dst_y * (unsigned)s + (unsigned)sy_sub) * (size_t)hd_width;
+                    if (sx < 320)
+                        memcpy(hd_snapshot, hd_from, (size_t)hd_width * sizeof(*hd_snapshot));
+                    for (unsigned column = 0; column < width; ++column) {
+                        const unsigned vx = (dx + column) & VRAM_X_MASK;
+                        if (vx >= 320)
+                            continue;
+                        const unsigned svx = (sx + column) & VRAM_X_MASK;
+                        const int dhx = ((int)vx + margin) * s;
+                        if (svx < 320 && sx < 320) {
+                            const int shx = ((int)svx + margin) * s;
+                            for (int sx_sub = 0; sx_sub < s; ++sx_sub) {
+                                uint16_t *p = hd_to + dhx + sx_sub;
+                                if (!host->vram_skip_masked || (*p & VRAM_MASK_BIT) == 0)
+                                    *p = hd_snapshot[shx + sx_sub] | force_mask;
+                            }
+                        } else {
+                            const uint16_t px = snapshot[column] | force_mask;
+                            for (int sx_sub = 0; sx_sub < s; ++sx_sub) {
+                                uint16_t *p = hd_to + dhx + sx_sub;
+                                if (!host->vram_skip_masked || (*p & VRAM_MASK_BIT) == 0)
+                                    *p = px;
+                            }
+                        }
                     }
                 }
             }

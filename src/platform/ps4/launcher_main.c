@@ -14,7 +14,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define LAUNCHER_VERSION_TAG "v1.11.0"
+#define LAUNCHER_VERSION_TAG "v1.12.0"
 #define DATA_ROOT "/data/HMBTN_Launcher"
 #define DLL_V2_PATH DATA_ROOT "/hmgame.dll"
 #define PATCH_ID_V2_PATH DATA_ROOT "/patch_id.hmp"
@@ -67,6 +67,8 @@ static void cleanup_all(void)
     penyu_launcher_video_close(launcher.video);
     launcher.video = NULL;
     penyu_memory_cards_close(&launcher.cards);
+    free(launcher.host.hd_vram);
+    launcher.host.hd_vram = NULL;
     free(launcher.host.wide_vram);
     launcher.host.wide_vram = NULL;
     free(launcher.host.vram);
@@ -225,7 +227,7 @@ static void on_ota_progress(void *context, const char *line1, const char *line2,
     (void)context;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.11",
+        "HMBTN DYNAMIC LAUNCHER v1.12",
         line1,
         line2,
         "SERVER: sipenyu.attractively.site",
@@ -255,7 +257,7 @@ static void on_patch_progress(void *context, const char *status_line, unsigned p
     const char *patch_label = context ? (const char *)context : DATA_ROOT;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.11",
+        "HMBTN DYNAMIC LAUNCHER v1.12",
         status_line,
         patch_label,
         "DISC: " DISC_DIRECTORY,
@@ -275,6 +277,11 @@ static bool init_base_services(bool persistent_state)
     if (host->wide_vram) {
         host->wide_vram_word_count = PENYU_WIDE_VRAM_WORDS;
         host->config.widescreen_margin = PENYU_WIDE_MARGIN;
+    }
+    host->hd_vram = calloc(PENYU_HD_VRAM_WORDS, sizeof *host->hd_vram);
+    if (host->hd_vram) {
+        host->hd_vram_word_count = PENYU_HD_VRAM_WORDS;
+        host->config.hd_scale = 2; /* Default: True 2x HD Internal Resolution (852x480) */
     }
     host->draw.right = PENYU_VRAM_WIDTH - 1;
     host->draw.bottom = PENYU_VRAM_BANK_HEIGHT - 1;
@@ -423,7 +430,7 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.11",
+            "HMBTN DYNAMIC LAUNCHER v1.12",
             "CHECKING GAME FILES...",
             "V2.0: hmgame.dll + patch_id.hmp",
             "V1.X: HarvestMoonBTN.exe",
@@ -488,7 +495,7 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.11",
+            "HMBTN DYNAMIC LAUNCHER v1.12",
             "LOADING PE64 MODULE...",
             mode_label,
             layout.from_cache ? "ASSETS: CACHED" : "ASSETS: FRESHLY PATCHED",

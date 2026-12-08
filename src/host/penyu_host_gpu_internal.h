@@ -30,4 +30,17 @@ static inline int penyu_gpu_wide_margin(const PenyuHost *host)
     return margin;
 }
 
+static inline int penyu_gpu_hd_scale(const PenyuHost *host)
+{
+    const int s = (int)host->config.hd_scale;
+    if (s < 2 || s > PENYU_HD_MAX_SCALE || !host->hd_vram)
+        return 1;
+    const int margin = penyu_gpu_wide_margin(host);
+    const size_t hd_w = (size_t)(320 + margin * 2) * (size_t)s;
+    const size_t hd_h = (size_t)PENYU_VRAM_BANK_HEIGHT * (size_t)s;
+    if (host->hd_vram_word_count < hd_w * hd_h)
+        return 1;
+    return s;
+}
+
 #endif

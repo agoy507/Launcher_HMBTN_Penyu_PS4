@@ -36,6 +36,9 @@ enum {
     PENYU_WIDE_MARGIN = 53,
     PENYU_WIDE_WIDTH = 320 + PENYU_WIDE_MARGIN * 2,
     PENYU_WIDE_VRAM_WORDS = PENYU_WIDE_WIDTH * PENYU_VRAM_BANK_HEIGHT,
+    PENYU_HD_MAX_SCALE = 3,
+    PENYU_HD_MAX_WIDTH = PENYU_WIDE_WIDTH * PENYU_HD_MAX_SCALE,
+    PENYU_HD_VRAM_WORDS = PENYU_HD_MAX_WIDTH * (PENYU_VRAM_BANK_HEIGHT * PENYU_HD_MAX_SCALE),
 };
 
 typedef struct {
@@ -83,6 +86,7 @@ typedef struct {
     bool music_muted;
     bool bilinear_3d;
     bool disable_dither;
+    uint8_t hd_scale; /* 1=native, 2=2x HD (852x480), 3=3x HD (1278x720) */
 } PenyuHostConfig;
 
 struct PenyuGameIdBootImage;
@@ -112,7 +116,11 @@ typedef struct {
     /* Appended at the end to preserve binary layout for cached host objects. */
     uint16_t *wide_vram;
     size_t wide_vram_word_count;
+    uint16_t *hd_vram;
+    size_t hd_vram_word_count;
 } PenyuHost;
+
+void penyu_gpu_sync_hd_from_wide(PenyuHost *host);
 
 uint64_t w2c_host_cd_search(uint64_t context, uint32_t path_offset, uint64_t lba_offset, uint32_t size_offset);
 void w2c_host_cd_read(uint64_t context, uint32_t lba, uint32_t count, uint64_t destination, uint32_t mode);

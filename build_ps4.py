@@ -17,7 +17,8 @@ LLVM_BIN = Path(os.environ.get("LLVM_BIN", r"C:\Program Files\LLVM\bin")).resolv
 
 TITLE_ID = "HMBT00003"
 CONTENT_ID = f"UP0000-{TITLE_ID}_00-HMBTNLAUNCHER001"
-VERSION = "01.11"
+VERSION = "01.12"
+MASTER_VERSION = "01.00"
 TITLE = "Harvest Moon: BTN Launcher"
 TARGET_TRIPLE = "x86_64-pc-freebsd12-elf"
 
@@ -186,7 +187,7 @@ def main() -> int:
         ("SYSTEM_VER", "Integer", 4, 1020),
         ("TITLE", "Utf8", 128, TITLE),
         ("TITLE_ID", "Utf8", 12, TITLE_ID),
-        ("VERSION", "Utf8", 8, VERSION),
+        ("VERSION", "Utf8", 8, MASTER_VERSION),
     ]
     for key, kind, maxsize, value in sfo_entries:
         run_cmd([

@@ -91,11 +91,13 @@ struct PenyuLauncherVideo {
     uint32_t *frame_buf;
     uint32_t *scale_buf;
     uint32_t *rgb555_lut;
-    HmbtnScaler *scaler;
     uint32_t row_buf[max_output_width];
+    uint32_t row_buf_b[max_output_width];
+    uint32_t row_buf_mid[max_output_width];
     uint16_t x_lut[max_output_width];
     int x_lut_src_w;
     int x_lut_dst_w;
+    int ui_scale;
     SDL_Rect last_dest;
     bool last_dest_valid;
     bool status_frame_active;
@@ -153,9 +155,6 @@ static void init_pixel_format_shifts(PenyuLauncherVideo *video, uint8_t rs, uint
     video->g_shift = gs;
     video->b_shift = bs;
     video->a_mask = amask;
-    if (video->scaler) {
-        hmbtn_scaler_set_format(video->scaler, rs, gs, bs, amask);
-    }
     if (video->rgb555_lut) {
         for (uint32_t i = 0; i < 32768u; ++i) {
             const uint32_t r5 = i & 31u;
@@ -188,21 +187,32 @@ static void apply_filter_mode(PenyuLauncherVideo *video) {
         return;
     }
     if (video->filter_mode < 0 || video->filter_mode >= HMBTN_FILTER_COUNT) {
-        video->filter_mode = HMBTN_FILTER_XBRZ3X;
+        video->filter_mode = HMBTN_FILTER_HD2X;
     }
     if (video->host) {
-        video->host->config.bilinear_3d = (video->filter_mode == HMBTN_FILTER_BILINEAR_3D);
+        const uint8_t prev_scale = video->host->config.hd_scale;
+        uint8_t next_scale = 1u;
+        if (video->filter_mode == HMBTN_FILTER_HD2X) {
+            next_scale = 2u;
+        } else if (video->filter_mode == HMBTN_FILTER_HD3X) {
+            next_scale = 3u;
+        }
+        video->host->config.hd_scale = next_scale;
+        video->host->config.bilinear_3d = false;
         video->host->config.disable_dither = (video->filter_mode != HMBTN_FILTER_NEAREST);
+        if (next_scale > 1u && next_scale != prev_scale) {
+            penyu_gpu_sync_hd_from_wide(video->host);
+        }
     }
 }
 
 static const char *filter_mode_label(int mode, bool english) {
     switch (mode) {
-    case HMBTN_FILTER_XBRZ3X:      return "< XBRZ 3X HD >";
-    case HMBTN_FILTER_BILINEAR_3D: return "< BILINEAR 3D >";
-    case HMBTN_FILTER_BILINEAR:    return "< BILINEAR >";
-    case HMBTN_FILTER_NEAREST:     return english ? "< NEAREST >" : "< ASLI >";
-    default:                       return "< XBRZ 3X HD >";
+    case HMBTN_FILTER_HD2X:    return "< HD 2X (480P) >";
+    case HMBTN_FILTER_HD3X:    return "< HD 3X (720P) >";
+    case HMBTN_FILTER_SHARP1X: return "< SHARP 1X >";
+    case HMBTN_FILTER_NEAREST: return english ? "< NATIVE PS1 >" : "< ASLI (PS1) >";
+    default:                   return "< HD 2X (480P) >";
     }
 }
 
@@ -268,11 +278,7 @@ static void load_settings(PenyuLauncherVideo *video) {
     }
     fclose(file);
     video->screen_mode = SCREEN_WIDE_16_9;
-    video->scaler = hmbtn_scaler_create(PENYU_VRAM_WIDTH, PENYU_VRAM_BANK_HEIGHT,
-                                        video->r_shift, video->g_shift, video->b_shift,
-                                        video->a_mask, 4);
     apply_screen_mode(video);
-    apply_filter_mode(video);
     apply_filter_mode(video);
     apply_volume(video);
 }
@@ -344,16 +350,18 @@ static const uint8_t *glyph_5x7(char ch) {
 static void draw_rect_alpha(const PenyuLauncherVideo *video, uint32_t *buf, int bw, int bh,
                             int x, int y, int w, int h,
                             uint8_t r, uint8_t g, uint8_t b, unsigned int alpha) {
-    const int x0 = x < 0 ? 0 : x;
-    const int y0 = y < 0 ? 0 : y;
-    const int x1 = (x + w > bw) ? bw : (x + w);
-    const int y1 = (y + h > bh) ? bh : (y + h);
+    const int sc = video->ui_scale > 1 ? video->ui_scale : 1;
+    const int pbw = bw * sc;
+    const int x0 = (x < 0 ? 0 : x) * sc;
+    const int y0 = (y < 0 ? 0 : y) * sc;
+    const int x1 = ((x + w > bw) ? bw : (x + w)) * sc;
+    const int y1 = ((y + h > bh) ? bh : (y + h)) * sc;
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
     const uint32_t solid = pack_rgb(video, r, g, b);
     for (int row = y0; row < y1; ++row) {
-        uint32_t *line = buf + (size_t)row * (size_t)bw;
+        uint32_t *line = buf + (size_t)row * (size_t)pbw;
         if (alpha >= 255u) {
             for (int col = x0; col < x1; ++col) {
                 line[col] = solid;
@@ -376,6 +384,8 @@ static void draw_border(const PenyuLauncherVideo *video, uint32_t *buf, int bw, 
 
 static void draw_text(const PenyuLauncherVideo *video, uint32_t *buf, int bw, int bh,
                       int x, int y, const char *text, uint8_t r, uint8_t g, uint8_t b) {
+    const int sc = video->ui_scale > 1 ? video->ui_scale : 1;
+    const int pbw = bw * sc;
     const uint32_t fg = pack_rgb(video, r, g, b);
     const uint32_t shadow = pack_rgb(video, 10, 12, 16);
     int cx = x;
@@ -393,10 +403,16 @@ static void draw_text(const PenyuLauncherVideo *video, uint32_t *buf, int bw, in
                 }
                 const int px = cx + gx;
                 if (px + 1 >= 0 && px + 1 < bw && py + 1 < bh) {
-                    buf[(size_t)(py + 1) * (size_t)bw + (size_t)(px + 1)] = shadow;
+                    for (int sy = 0; sy < sc; ++sy) {
+                        uint32_t *sl = buf + (size_t)((py + 1) * sc + sy) * (size_t)pbw + (size_t)((px + 1) * sc);
+                        for (int sx = 0; sx < sc; ++sx) sl[sx] = shadow;
+                    }
                 }
                 if (px >= 0 && px < bw) {
-                    buf[(size_t)py * (size_t)bw + (size_t)px] = fg;
+                    for (int sy = 0; sy < sc; ++sy) {
+                        uint32_t *fl = buf + (size_t)(py * sc + sy) * (size_t)pbw + (size_t)(px * sc);
+                        for (int sx = 0; sx < sc; ++sx) fl[sx] = fg;
+                    }
                 }
             }
         }
@@ -998,7 +1014,37 @@ static void build_frame_buffer(PenyuLauncherVideo *video, PenyuDisplayEnv displa
     }
 
     const uint32_t *lut = video->rgb555_lut;
-    if (wide_frame_active(video, display)) {
+    const bool wide = wide_frame_active(video, display);
+    const int hd_s = (video->host->hd_vram && !display.rgb24 &&
+                      video->host->config.hd_scale >= 2u &&
+                      video->host->config.hd_scale <= PENYU_HD_MAX_SCALE &&
+                      display.x == 0 && display.width == 320 && display.height <= 240)
+                         ? (int)video->host->config.hd_scale
+                         : 1;
+
+    if (hd_s > 1) {
+        const int margin = (int)video->host->config.widescreen_margin;
+        const int hd_stride = (320 + margin * 2) * hd_s;
+        const int x_off = wide ? 0 : (margin * hd_s);
+        const int w = wide ? hd_stride : (320 * hd_s);
+        const int h = display.height * hd_s;
+        if (w <= vout_width && h <= vout_height) {
+            for (int hy = 0; hy < h; ++hy) {
+                const unsigned int sy = (unsigned int)((display.y * hd_s) + hy) %
+                                        (unsigned int)(PENYU_VRAM_BANK_HEIGHT * hd_s);
+                const uint16_t *src = video->host->hd_vram + (size_t)sy * (size_t)hd_stride + x_off;
+                uint32_t *dst = video->frame_buf + (size_t)hy * (size_t)w;
+                for (int hx = 0; hx < w; ++hx) {
+                    dst[hx] = lut[src[hx] & 0x7fffu];
+                }
+            }
+            *out_w = w;
+            *out_h = h;
+            return;
+        }
+    }
+
+    if (wide) {
         const int w = PENYU_WIDE_WIDTH;
         const int h = display.height;
         for (int y = 0; y < h; ++y) {
@@ -1074,6 +1120,65 @@ static void stretch_row_h_bilinear(const uint32_t *src_row, int src_w,
     }
 }
 
+static inline uint32_t avg50_px(uint32_t a, uint32_t b, uint32_t a_mask) {
+    return a_mask | ((((a & 0x00fefefeu) + (b & 0x00fefefeu)) >> 1u) + ((a & b) & 0x00010101u));
+}
+
+/* Crisp 1.5x horizontal scale: maps every 2 source pixels [a, b] -> 3 output pixels [a, avg(a,b), b].
+   Zero vaseline blur (2/3 pixels are 100% pure sharp) and zero uneven nearest wobble! */
+static void crisp_1_5x_hrow(const uint32_t *src, int src_w, uint32_t *dst, int dst_w, uint32_t a_mask) {
+    if (src_w == 852 && dst_w == 1280) {
+        dst[0] = src[0];
+        uint32_t *out = dst + 1;
+        for (int sx = 0; sx < 852; sx += 2) {
+            const uint32_t a = src[sx];
+            const uint32_t b = src[sx + 1];
+            out[0] = a;
+            out[1] = avg50_px(a, b, a_mask);
+            out[2] = b;
+            out += 3;
+        }
+        dst[1279] = src[851];
+        return;
+    }
+    if (src_w * 2 == dst_w) {
+        for (int sx = 0; sx < src_w; ++sx) {
+            const uint32_t p = src[sx];
+            dst[sx * 2] = p;
+            dst[sx * 2 + 1] = p;
+        }
+        return;
+    }
+    stretch_row_h_bilinear(src, src_w, dst, dst_w, a_mask);
+}
+
+/* Crisp Sharp-Bilinear 3x horizontal row: [A, A, avg(A,B)]? Better: 1px crisp center + gentle 25% edge
+   so 240p->720p has slightly smoothed pixel transitions WITHOUT looking blurry. */
+static inline uint32_t blend_25_px(uint32_t main_px, uint32_t edge_px, uint32_t a_mask) {
+    const uint32_t rb = (((main_px & 0x00ff00ffu) * 3u + (edge_px & 0x00ff00ffu) + 0x00020002u) >> 2u) & 0x00ff00ffu;
+    const uint32_t g  = (((main_px & 0x0000ff00u) * 3u + (edge_px & 0x0000ff00u) + 0x00000200u) >> 2u) & 0x0000ff00u;
+    return a_mask | rb | g;
+}
+
+static void sharp_3x_hrow(const uint32_t *src, int src_w, uint32_t *dst, int dst_w, uint32_t a_mask) {
+    if (src_w == 426 && dst_w == 1280) {
+        dst[0] = src[0];
+        uint32_t *out = dst + 1;
+        for (int sx = 0; sx < 426; ++sx) {
+            const uint32_t cur = src[sx];
+            const uint32_t prev = (sx > 0) ? src[sx - 1] : cur;
+            const uint32_t next = (sx + 1 < 426) ? src[sx + 1] : cur;
+            out[0] = (prev == cur) ? cur : blend_25_px(cur, prev, a_mask);
+            out[1] = cur;
+            out[2] = (next == cur) ? cur : blend_25_px(cur, next, a_mask);
+            out += 3;
+        }
+        dst[1279] = src[425];
+        return;
+    }
+    stretch_row_h_bilinear(src, src_w, dst, dst_w, a_mask);
+}
+
 static bool blit_to_vout(PenyuLauncherVideo *video, int src_w, int src_h) {
     const SDL_Rect dest = choose_dest_rect(video, vout_width, vout_height, src_w, src_h);
     if (dest.w <= 0 || dest.h <= 0 || dest.w > max_output_width) {
@@ -1110,51 +1215,70 @@ static bool blit_to_vout(PenyuLauncherVideo *video, int src_w, int src_h) {
     const size_t row_bytes = (size_t)dest.w * sizeof(uint32_t);
     bool blitted = false;
 
-    if (!video->status_frame_active && video->scaler && video->scale_buf &&
-        video->filter_mode != HMBTN_FILTER_NEAREST) {
-        if (video->filter_mode == HMBTN_FILTER_XBRZ3X &&
-            src_w * 3 <= vout_width && src_h * 3 <= vout_height) {
-            const int xw = src_w * 3;
-            const int xh = src_h * 3;
-            if (hmbtn_scaler_xbrz3x(video->scaler, video->frame_buf, src_w, src_h,
-                                    video->scale_buf, xw)) {
-                if (xw == 1278 && xh == dest.h && dest.w == 1280) {
-                    /* Exact 3x widescreen fast path: 426x240 -> 1278x720 + 1px edge pad = 1280x720. */
-                    for (int dy = 0; dy < dest.h; ++dy) {
-                        const uint32_t *srow = video->scale_buf + (size_t)dy * (size_t)xw;
-                        row_buf[0] = srow[0];
-                        memcpy(row_buf + 1, srow, (size_t)xw * sizeof(uint32_t));
-                        row_buf[1279] = srow[xw - 1];
-                        uint32_t *dst_row = fb + (size_t)(dest.y + dy) * vout_width + dest.x;
-                        memcpy(dst_row, row_buf, row_bytes);
-                    }
-                } else if (xh == dest.h) {
-                    /* Exact vertical 3x (e.g. 320x240 -> 960x720), smooth horizontal stretch to dest.w. */
-                    for (int dy = 0; dy < dest.h; ++dy) {
-                        const uint32_t *srow = video->scale_buf + (size_t)dy * (size_t)xw;
-                        stretch_row_h_bilinear(srow, xw, row_buf, dest.w, video->a_mask);
-                        uint32_t *dst_row = fb + (size_t)(dest.y + dy) * vout_width + dest.x;
-                        memcpy(dst_row, row_buf, row_bytes);
-                    }
-                } else {
-                    for (int dy = 0; dy < dest.h; ++dy) {
-                        const int sy = (int)(((int64_t)dy * xh) / dest.h);
-                        const uint32_t *srow = video->scale_buf + (size_t)sy * (size_t)xw;
-                        stretch_row_h_bilinear(srow, xw, row_buf, dest.w, video->a_mask);
-                        uint32_t *dst_row = fb + (size_t)(dest.y + dy) * vout_width + dest.x;
-                        memcpy(dst_row, row_buf, row_bytes);
-                    }
-                }
-                blitted = true;
+    if (!video->status_frame_active) {
+        if (src_w == 1278 && src_h == 720 && dest.w == 1280 && dest.h == 720) {
+            /* HD 3x exact native 720p fast path: direct 1:1 copy + 1px edge pad. */
+            for (int dy = 0; dy < 720; ++dy) {
+                const uint32_t *srow = video->frame_buf + (size_t)dy * 1278u;
+                row_buf[0] = srow[0];
+                memcpy(row_buf + 1, srow, 1278u * sizeof(uint32_t));
+                row_buf[1279] = srow[1277];
+                uint32_t *dst_row = fb + (size_t)(dest.y + dy) * vout_width + dest.x;
+                memcpy(dst_row, row_buf, row_bytes);
             }
-        } else {
-            /* BILINEAR / BILINEAR_3D (or xBRZ fallback for >426x240 interlaced modes). */
-            if (hmbtn_scaler_bilinear(video->scaler, video->frame_buf, src_w, src_h,
-                                      video->scale_buf, dest.w, dest.h, dest.w)) {
-                for (int dy = 0; dy < dest.h; ++dy) {
-                    const uint32_t *srow = video->scale_buf + (size_t)dy * (size_t)dest.w;
-                    uint32_t *dst_row = fb + (size_t)(dest.y + dy) * vout_width + dest.x;
-                    memcpy(dst_row, srow, row_bytes);
+            blitted = true;
+        } else if (src_h == 480 && dest.h == 720) {
+            /* HD 2x exact 1.5x crisp path (852x480 or 640x480 -> 1280x720):
+               each pair of rows (r0, r1) emits [r0, avg50(r0,r1), r1]. Zero blur, <1 ms! */
+            uint32_t *row_a = video->row_buf;
+            uint32_t *row_b = video->row_buf_b;
+            uint32_t *row_m = video->row_buf_mid;
+            for (int sy = 0, dy = 0; sy < 480; sy += 2, dy += 3) {
+                crisp_1_5x_hrow(video->frame_buf + (size_t)sy * (size_t)src_w, src_w, row_a, dest.w, video->a_mask);
+                crisp_1_5x_hrow(video->frame_buf + (size_t)(sy + 1) * (size_t)src_w, src_w, row_b, dest.w, video->a_mask);
+                for (int dx = 0; dx < dest.w; ++dx) {
+                    row_m[dx] = avg50_px(row_a[dx], row_b[dx], video->a_mask);
+                }
+                memcpy(fb + (size_t)(dest.y + dy + 0) * vout_width + dest.x, row_a, row_bytes);
+                memcpy(fb + (size_t)(dest.y + dy + 1) * vout_width + dest.x, row_m, row_bytes);
+                memcpy(fb + (size_t)(dest.y + dy + 2) * vout_width + dest.x, row_b, row_bytes);
+            }
+            blitted = true;
+        } else if (src_h == 720 && dest.h == 720) {
+            /* HD 3x non-widescreen (960x720 -> 1280x720). */
+            for (int dy = 0; dy < 720; ++dy) {
+                const uint32_t *srow = video->frame_buf + (size_t)dy * (size_t)src_w;
+                stretch_row_h_bilinear(srow, src_w, row_buf, dest.w, video->a_mask);
+                memcpy(fb + (size_t)(dest.y + dy) * vout_width + dest.x, row_buf, row_bytes);
+            }
+            blitted = true;
+        } else if (video->filter_mode == HMBTN_FILTER_SHARP1X && src_h == 240 && dest.h == 720) {
+            /* Sharp 1x: crisp pixel centers with subtle 25% edge transition on 3x3 blocks (zero blur). */
+            uint32_t *cur = video->row_buf;
+            uint32_t *prv = video->row_buf_b;
+            uint32_t *out = video->row_buf_mid;
+            uint32_t *nxt = video->scale_buf;
+            if (nxt) {
+                sharp_3x_hrow(video->frame_buf, src_w, cur, dest.w, video->a_mask);
+                memcpy(prv, cur, row_bytes);
+                for (int sy = 0, dy = 0; sy < 240; ++sy, dy += 3) {
+                    if (sy + 1 < 240) {
+                        sharp_3x_hrow(video->frame_buf + (size_t)(sy + 1) * (size_t)src_w,
+                                      src_w, nxt, dest.w, video->a_mask);
+                    } else {
+                        memcpy(nxt, cur, row_bytes);
+                    }
+                    for (int dx = 0; dx < dest.w; ++dx) {
+                        out[dx] = (prv[dx] == cur[dx]) ? cur[dx] : blend_25_px(cur[dx], prv[dx], video->a_mask);
+                    }
+                    memcpy(fb + (size_t)(dest.y + dy + 0) * vout_width + dest.x, out, row_bytes);
+                    memcpy(fb + (size_t)(dest.y + dy + 1) * vout_width + dest.x, cur, row_bytes);
+                    for (int dx = 0; dx < dest.w; ++dx) {
+                        out[dx] = (nxt[dx] == cur[dx]) ? cur[dx] : blend_25_px(cur[dx], nxt[dx], video->a_mask);
+                    }
+                    memcpy(fb + (size_t)(dest.y + dy + 2) * vout_width + dest.x, out, row_bytes);
+                    memcpy(prv, cur, row_bytes);
+                    memcpy(cur, nxt, row_bytes);
                 }
                 blitted = true;
             }
@@ -1316,9 +1440,12 @@ static void present(void *context, bool enabled) {
     int src_w = 320;
     int src_h = 240;
     build_frame_buffer(video, display, has_frame, &src_w, &src_h);
-    draw_fps_hud(video, video->frame_buf, src_w, src_h);
-    draw_toast_hud(video, video->frame_buf, src_w, src_h);
-    draw_menu_overlay(video, video->frame_buf, src_w, src_h);
+    video->ui_scale = (src_h >= 600) ? 3 : ((src_h >= 400) ? 2 : 1);
+    const int ui_w = src_w / video->ui_scale;
+    const int ui_h = src_h / video->ui_scale;
+    draw_fps_hud(video, video->frame_buf, ui_w, ui_h);
+    draw_toast_hud(video, video->frame_buf, ui_w, ui_h);
+    draw_menu_overlay(video, video->frame_buf, ui_w, ui_h);
 
     bool rendered;
     if (video->vout_active) {
@@ -1455,9 +1582,6 @@ void penyu_launcher_video_set_menu_callbacks(PenyuLauncherVideo *video,
     }
     video->callbacks = *callbacks;
     load_settings(video);
-    video->scaler = hmbtn_scaler_create(PENYU_VRAM_WIDTH, PENYU_VRAM_BANK_HEIGHT,
-                                        video->r_shift, video->g_shift, video->b_shift,
-                                        video->a_mask, 4);
     apply_screen_mode(video);
     apply_filter_mode(video);
     apply_volume(video);
@@ -1488,14 +1612,15 @@ PenyuLauncherVideo *penyu_launcher_video_open(PenyuHost *host) {
     video->vout_handle = -1;
     video->pad_handle = -1;
     video->screen_mode = SCREEN_WIDE_16_9;
-    video->filter_mode = HMBTN_FILTER_XBRZ3X;
+    video->filter_mode = HMBTN_FILTER_HD2X;
+    video->ui_scale = 1;
     video->volume_percent = 100;
     video->auto_ota = true;
     video->variant = -1;
     video->state_slot = 1;
 
-    video->frame_buf = calloc((size_t)PENYU_VRAM_WIDTH * PENYU_VRAM_BANK_HEIGHT, sizeof(uint32_t));
-    video->scale_buf = calloc((size_t)vout_width * (size_t)vout_height, sizeof(uint32_t));
+    video->frame_buf = calloc((size_t)vout_width * (size_t)vout_height, sizeof(uint32_t));
+    video->scale_buf = calloc((size_t)max_output_width, sizeof(uint32_t));
     video->rgb555_lut = calloc(32768u, sizeof(uint32_t));
     if (!video->frame_buf || !video->scale_buf || !video->rgb555_lut) {
         goto fail;
@@ -1532,9 +1657,6 @@ PenyuLauncherVideo *penyu_launcher_video_open(PenyuHost *host) {
         }
     }
 
-    video->scaler = hmbtn_scaler_create(PENYU_VRAM_WIDTH, PENYU_VRAM_BANK_HEIGHT,
-                                        video->r_shift, video->g_shift, video->b_shift,
-                                        video->a_mask, 4);
     apply_screen_mode(video);
     apply_filter_mode(video);
 
@@ -1600,6 +1722,7 @@ static void present_status_frame(PenyuLauncherVideo *video,
     if (!video || !video->frame_buf) {
         return;
     }
+    video->ui_scale = 1;
     const int w = 320;
     const int h = 240;
     const uint32_t bg = pack_rgb(video, 10, 16, 26);
@@ -1726,7 +1849,6 @@ void penyu_launcher_video_close(PenyuLauncherVideo *video) {
     if (video->video_initialized) {
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
     }
-    hmbtn_scaler_destroy(video->scaler);
     free(video->scale_buf);
     free(video->rgb555_lut);
     free(video->frame_buf);

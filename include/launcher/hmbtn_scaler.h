@@ -10,9 +10,9 @@ extern "C" {
 #endif
 
 typedef enum {
-    HMBTN_FILTER_XBRZ3X = 0,
-    HMBTN_FILTER_BILINEAR_3D = 1,
-    HMBTN_FILTER_BILINEAR = 2,
+    HMBTN_FILTER_HD2X = 0,
+    HMBTN_FILTER_HD3X = 1,
+    HMBTN_FILTER_SHARP1X = 2,
     HMBTN_FILTER_NEAREST = 3,
     HMBTN_FILTER_COUNT = 4,
 } HmbtnFilterMode;

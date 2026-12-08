@@ -1,5 +1,12 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.12.0] — PKG `v01.12`
+- **True Internal Resolution 2× & 3× HD (ala DuckStation)**: mengganti xBRZ/Bilinear yang mengubah/memburamkan tekstur dengan rasterizer resolusi internal asli di `penyu_host_gp0.c` (`hd_vram`, stepper inkremental cepat):
+  - **`< HD 2X (480P) >` (default)**: render 3D internal `852×480` dengan tekstur 100% asli tajam + upscale **Crisp 1.5×** (`[A, avg(A,B), B]`, bebas blur) ke `1280×720` + de-dither.
+  - **`< HD 3X (720P) >`**: render 3D internal `1278×720` native 1:1 ke `1280×720` (ketajaman tepi poligon 3D maksimal tanpa blur).
+  - **`< SHARP 1X >`** & **`< ASLI (PS1) >`**: tetap tersedia di menu **L3 + R3 → `FILTER GAMBAR`**, dengan UI/HUD otomatis tajam di semua skala (`ui_scale`).
+- **Fix Overwrite PKG di PS4**: mengunci `VERSION` (`param.sfo` master version) pada `"01.00"` dan hanya menaikkan `APP_VER` (`"01.12"`) agar update PKG berikutnya dapat langsung menimpa di GoldHEN Package Installer tanpa perlu menghapus aplikasi lama.
+
 ## [v1.11.0] — PKG `v01.11`
 - **Engine Perhalus Gambar & Tekstur HD (ala DuckStation)**: menambahkan modul `hmbtn_scaler.c` dengan **xBRZ 3× multithread** (4 thread `scePthread` di CPU Jaguar PS4, skala eksak `426×240 → 1278×720` + de-dither), **Bilinear 3D** pada `draw_triangle()` di `penyu_host_gp0.c` (dengan clamp batas UV segitiga untuk mencegah bleed atlas & alpha-safe), **Bilinear 720p** separable, serta mode **Asli (Nearest)**.
 - **Pilihan `FILTER GAMBAR` di Menu L3 + R3**: dapat diganti instan saat bermain (`< XBRZ 3X HD >`, `< BILINEAR 3D >`, `< BILINEAR >`, `< ASLI >`) dan tersimpan otomatis di `settings.cfg` (`filter=0..3`, default `XBRZ 3X HD`).
