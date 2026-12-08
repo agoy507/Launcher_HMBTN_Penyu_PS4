@@ -545,6 +545,7 @@ HmbtnSaveStateStatus hmbtn_savestate_load_now(HmbtnSaveStateCtx *ctx, PenyuHost 
         memcpy(host->vram, saved_vram, hdr.vram_bytes);
     if (saved_wide && host->wide_vram)
         memcpy(host->wide_vram, saved_wide, hdr.wide_vram_bytes);
+    penyu_gpu_sync_hd_from_wide(host);
     host->display = saved_display;
     host->draw = saved_draw;
     host->config.world_frame = host->video.frame_no;
@@ -577,7 +578,8 @@ HmbtnSaveStateStatus hmbtn_savestate_load_now(HmbtnSaveStateCtx *ctx, PenyuHost 
     if (has_spu && host->spu) {
         host->spu->reserved = spu_pod.reserved;
         host->spu->mono = (spu_pod.mono != 0u);
-        host->spu->sequence_context = spu_pod.sequence_context;
+        /* Rebind live host pointer (never restore stale PenyuHost* from a previous boot/core load address). */
+        host->spu->sequence_context = spu_pod.sequence_context ? (uint64_t)(uintptr_t)host : 0u;
         memcpy(host->spu->voices, spu_pod.voices, sizeof host->spu->voices);
     }
 

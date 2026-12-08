@@ -1,5 +1,8 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.15.4] — Fix Crash Muat State (`hmbtn_core.elf`)
+- **Fix Crash `CE-34878-0` saat Muat State (`hmbtn_savestate.c`)**: `hmbtn_savestate_load_now()` sebelumnya menimpa `host->spu->sequence_context` dengan alamat pointer `PenyuHost*` mentah dari sesi/versi lama di file `.hst`, sehingga tick audio berikutnya langsung segfault ketika `hmbtn_core.elf` dimuat di alamat `mmap` baru. Kini `sequence_context` otomatis di-rebind ke alamat `host` aktif (file `slot1..5.hst` lama di HDD tetap 100% kompatibel) dan `penyu_gpu_sync_hd_from_wide()` dipanggil langsung saat load agar tampilan HD ikut sinkron instan.
+
 ## [v1.15.3] — 9× Faster 6-Core Strip-Binned GP0 Rasterizer (`hmbtn_core.elf`)
 - **Perbaikan Bug Double-Buffer 50% Core Idle + Dynamic Work-Stealing 24 Strip**: menghitung rentang vertikal HD aktif langsung dari perintah gambar di batch aktif (sebelumnya `min_top`/`max_bot` menyeret buffer frame sebelumnya sehingga 3 dari 6 core selalu menganggur), lalu membagi menjadi 24 strip horizontal dinamis (`__atomic_fetch_add`) agar seluruh 6 core CPU PS4 seimbang penuh.
 - **Pre-Parse + CSR Strip Binning + Exact Span + LUT CLUT 4-bit Pra-Modulasi**: poligon di-parse & disetup sekali per batch (bukan diulang 6×/24×), rentang X setiap scanline dihitung eksak sekali per baris tanpa cabang edge di loop piksel, tekstur 4-bit CLUT datar memakai LUT 16-warna pra-modulasi (`mod_clut` + bitmask transparansi eksak), dan billboard karakter memakai jalur Sharp-Bilinear konstan-V per scanline.
