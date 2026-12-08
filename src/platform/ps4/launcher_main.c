@@ -15,7 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define LAUNCHER_VERSION_TAG "v1.14.0"
+#define LAUNCHER_VERSION_TAG "v1.15.0"
 #define DATA_ROOT "/data/HMBTN_Launcher"
 #define DLL_V2_PATH DATA_ROOT "/hmgame.dll"
 #define PATCH_ID_V2_PATH DATA_ROOT "/patch_id.hmp"
@@ -230,7 +230,7 @@ static void on_ota_progress(void *context, const char *line1, const char *line2,
     (void)context;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.14",
+        "HMBTN DYNAMIC LAUNCHER v1.15",
         line1,
         line2,
         "SERVER: sipenyu.attractively.site",
@@ -260,7 +260,7 @@ static void on_patch_progress(void *context, const char *status_line, unsigned p
     const char *patch_label = context ? (const char *)context : DATA_ROOT;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.14",
+        "HMBTN DYNAMIC LAUNCHER v1.15",
         status_line,
         patch_label,
         "DISC: " DISC_DIRECTORY,
@@ -340,7 +340,7 @@ static bool init_base_services(bool persistent_state)
     return true;
 }
 
-int main(void)
+__attribute__((visibility("default"))) int hmbtn_core_main(int skip_self_update)
 {
     launcher.host.diagnostics = stderr;
     const bool persistent_state = ensure_dir(DATA_ROOT);
@@ -348,11 +348,11 @@ int main(void)
         ensure_dir(DISC_DIRECTORY);
         ensure_dir(CACHE_DIRECTORY);
     }
-    launcher.log = persistent_state ? fopen(DATA_ROOT "/launcher.log", "w") : NULL;
+    launcher.log = persistent_state ? fopen(DATA_ROOT "/launcher.log", skip_self_update ? "a" : "w") : NULL;
     if (launcher.log)
         launcher.host.diagnostics = launcher.log;
 
-    report("HMBTN Launcher: starting up");
+    report("HMBTN Launcher: core " LAUNCHER_VERSION_TAG " starting up");
     if (!init_base_services(persistent_state)) {
         cleanup_all();
         return EXIT_FAILURE;
@@ -368,7 +368,8 @@ int main(void)
         err[0] = '\0';
         if (persistent_state && ota_enabled) {
             HmbtnGithubRelease gh_rel;
-            if (hmbtn_ota_check_github_release_ps4(LAUNCHER_VERSION_TAG, &gh_rel,
+            if (!skip_self_update &&
+                hmbtn_ota_check_github_release_ps4(LAUNCHER_VERSION_TAG, &gh_rel,
                                                    launcher.host.diagnostics)) {
                 char l1[96], l2[96], l3[96];
                 snprintf(l1, sizeof l1, "UPDATE LAUNCHER BARU: %s (LOKAL: %s)",
@@ -436,7 +437,7 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.14",
+            "HMBTN DYNAMIC LAUNCHER v1.15",
             "CHECKING GAME FILES...",
             "V2.0: hmgame.dll + patch_id.hmp",
             "V1.X: HarvestMoonBTN.exe",
@@ -501,7 +502,7 @@ int main(void)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.14",
+            "HMBTN DYNAMIC LAUNCHER v1.15",
             "LOADING PE64 MODULE...",
             mode_label,
             layout.from_cache ? "ASSETS: CACHED" : "ASSETS: FRESHLY PATCHED",

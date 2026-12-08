@@ -1,5 +1,9 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.15.0] — PKG `v01.15` + `hmbtn_core.elf`
+- **Zero-PKG Hot-Update Core (`hmbtn_core.elf`)**: memisahkan `eboot.bin` menjadi bootstrapper permanen (`boot_main.c` + `elf64_core_loader.c` + fallback core bawaan anti-brick) yang memuat engine launcher dinamis `/data/HMBTN_Launcher/hmbtn_core.elf` lewat `mmap(RWX)` + dynamic ELF64 relocation linker. Mulai setelah `v01.15`, semua update launcher dari GitHub cukup unduh `hmbtn_core.elf` (~300 KB) dan **langsung aktif di boot yang sama** tanpa keluar ke XMB, tanpa Package Installer, dan tanpa menghapus ikon. Auto-update game dari server Penyu (`hmgame.dll` + `.hmp`) tetap berjalan utuh.
+- **Verifikasi SHA-256 Asset GitHub Native + Drain VideoOut**: parser `hmbtn_ota.c` kini membaca field `"digest": "sha256:..."` langsung dari GitHub Releases API untuk `hmbtn_core.elf` maupun `.pkg`, dan `close_direct_vout()` menunggu flip terakhir selesai sebelum menutup VideoOut agar transisi bootstrapper → core berlangsung mulus.
+
 ## [v1.14.0] — PKG `v01.14`
 - **Optimasi Performa 6-Core Penuh PS4**: menaikkan worker pool GP0 dari 4 → **6 core CPU PS4** (`scePthreadAttrSetaffinity` core 1–5 + main thread), sekaligus memparalelkan konversi RGB555 `hd_vram → frame_buf` dan blit `720p` (`HD 2X` Crisp 1.5× & `HD 3X` 1:1) di ke-6 core.
 - **Mode Default `HALUS TEKSTUR: < KARAKTER >`**: menyaring Sharp-Bilinear **hanya pada quad karakter/hewan/sprite & sprite 2D** (dengan fast path 2-texel 1D untuk garis horizontal/vertikal) tanpa membebani bangunan/tanah 3D yang sudah mulus, memangkas beban CPU filter secara drastis sambil tetap menjaga karakter & dunia sama-sama halus.

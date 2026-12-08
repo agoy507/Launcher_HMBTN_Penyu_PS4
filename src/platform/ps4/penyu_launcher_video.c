@@ -1616,6 +1616,11 @@ static bool open_direct_vout(PenyuLauncherVideo *video) {
 }
 
 static void close_direct_vout(PenyuLauncherVideo *video) {
+    if (video->vout_active && video->vout_handle >= 0) {
+        for (int tries = 0; tries < 20 && sceVideoOutIsFlipPending(video->vout_handle) > 0; ++tries) {
+            sceKernelUsleep(8000u);
+        }
+    }
     if (video->vout_registered && video->vout_handle >= 0) {
         sceVideoOutUnregisterBuffers(video->vout_handle, 0);
         video->vout_registered = false;

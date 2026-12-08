@@ -1,4 +1,5 @@
 #include "launcher/hmbtn_ota.h"
+#include "launcher/elf64_core_loader.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -693,6 +694,25 @@ static bool ends_with_pkg(const char *name)
            (s[3] == 'g' || s[3] == 'G');
 }
 
+static bool parse_github_digest_sha256(const char *obj_s, const char *obj_e, char out_hex[65])
+{
+    char digest[128] = {0};
+    if (!json_get_string(obj_s, obj_e, "digest", digest, sizeof digest))
+        return false;
+    const char *hex = digest;
+    if (strncmp(hex, "sha256:", 7u) == 0 || strncmp(hex, "SHA256:", 7u) == 0)
+        hex += 7;
+    if (strlen(hex) != 64u)
+        return false;
+    for (size_t i = 0; i < 64u; ++i) {
+        if (!isxdigit((unsigned char)hex[i]))
+            return false;
+        out_hex[i] = (char)tolower((unsigned char)hex[i]);
+    }
+    out_hex[64] = '\0';
+    return true;
+}
+
 bool hmbtn_ota_parse_github_release(const char *json_text, size_t json_len, HmbtnGithubRelease *out)
 {
     if (!json_text || json_len < 16u || !out)
@@ -716,7 +736,8 @@ bool hmbtn_ota_parse_github_release(const char *json_text, size_t json_len, Hmbt
 
     /* Walk each {...} object inside the top-level "assets" JSON array */
     const char *p = as + 1;
-    bool found_fallback = false;
+    bool found_pkg_exact = false;
+    bool found_pkg_fallback = false;
     while (p < ae) {
         p = skip_ws(p, ae);
         if (p >= ae || *p == ']')
@@ -755,7 +776,7 @@ bool hmbtn_ota_parse_github_release(const char *json_text, size_t json_len, Hmbt
         if (!json_get_string(obj_s, obj_e, "name", name, sizeof name) ||
             !json_get_string(obj_s, obj_e, "browser_download_url", dl_url, sizeof dl_url))
             continue;
-        if (strncmp(dl_url, "https://", 8u) != 0 || !ends_with_pkg(name))
+        if (strncmp(dl_url, "https://", 8u) != 0)
             continue;
         json_get_string(obj_s, obj_e, "url", api_url, sizeof api_url);
         json_get_u64(obj_s, obj_e, "size", &sz);
@@ -763,15 +784,31 @@ bool hmbtn_ota_parse_github_release(const char *json_text, size_t json_len, Hmbt
         const char *chosen_url = (strncmp(api_url, "https://api.github.com/", 23u) == 0)
                                      ? api_url
                                      : dl_url;
+
+        if (strcmp(name, HMBTN_CORE_FILENAME) == 0) {
+            snprintf(out->core_url, sizeof out->core_url, "%s", chosen_url);
+            out->core_size = sz;
+            parse_github_digest_sha256(obj_s, obj_e, out->core_sha256);
+            out->has_core = true;
+            out->valid = true;
+            continue;
+        }
+
+        if (!ends_with_pkg(name))
+            continue;
+
         const bool exact = (strcmp(name, HMBTN_PKG_FILENAME) == 0);
-        if (exact || !found_fallback) {
+        if ((exact && !found_pkg_exact) || !found_pkg_fallback) {
             snprintf(out->asset_name, sizeof out->asset_name, "%s", name);
             snprintf(out->asset_url, sizeof out->asset_url, "%s", chosen_url);
             out->asset_size = sz;
+            char digest_hex[65] = {0};
+            if (parse_github_digest_sha256(obj_s, obj_e, digest_hex))
+                memcpy(out->expected_sha256, digest_hex, 65u);
             out->valid = true;
-            found_fallback = true;
+            found_pkg_fallback = true;
             if (exact)
-                break;
+                found_pkg_exact = true;
         }
     }
     return out->valid;
@@ -1676,6 +1713,167 @@ HmbtnSelfUpdateResult hmbtn_ota_download_and_install_pkg_ps4(const HmbtnGithubRe
     return HMBTN_SELFUPDATE_SAVED_TO_DATA_PKG;
 }
 
+bool hmbtn_ota_download_core_ps4(const HmbtnGithubRelease *release,
+                                 HmbtnOtaProgressFn progress,
+                                 HmbtnOtaCancelFn is_cancelled,
+                                 void *cb_ctx,
+                                 FILE *log)
+{
+    if (!release || !release->has_core || !release->core_url[0])
+        return false;
+
+    mkdir("/data/HMBTN_Launcher", 0777);
+    const char *dest_path = HMBTN_CORE_DEST_PATH;
+    char part_path[560];
+    snprintf(part_path, sizeof part_path, "%s.part", dest_path);
+
+    if (progress) {
+        char l1[96];
+        snprintf(l1, sizeof l1, "MENGUNDUH HOT-UPDATE %s...", release->tag_name);
+        progress(cb_ctx, l1, "OTOMATIS AKTIF TANPA INSTALL PKG!", 0);
+    }
+
+    Ps4HttpSession sess;
+    if (!ps4_http_session_open(&sess, 6u, log))
+        return false;
+
+    const char *accept_hdr = (strncmp(release->core_url, "https://api.github.com/", 23u) == 0)
+                                 ? "application/octet-stream"
+                                 : NULL;
+    int32_t conn_id = -1, req_id = -1;
+    if (!ps4_http_open_follow_redirects(sess.tmpl_id, release->core_url, accept_hdr,
+                                        &conn_id, &req_id, log)) {
+        ps4_http_session_close(&sess);
+        return false;
+    }
+
+    int32_t cl_result = 0;
+    size_t cl_size = 0;
+    uint64_t total_len = release->core_size;
+    if (sceHttpGetResponseContentLength(req_id, &cl_result, &cl_size) >= 0 &&
+        cl_result == 0 && cl_size > 0u) {
+        total_len = (uint64_t)cl_size;
+    }
+
+    FILE *out = fopen(part_path, "wb");
+    uint8_t *chunk = malloc(32768u);
+    if (!out || !chunk) {
+        if (out) fclose(out);
+        free(chunk);
+        sceHttpDeleteRequest(req_id);
+        sceHttpDeleteConnection(conn_id);
+        ps4_http_session_close(&sess);
+        return false;
+    }
+
+    Sha256Ctx sha;
+    sha256_init(&sha);
+    uint8_t hdr64[64] = {0};
+    size_t hdr_got = 0u;
+    uint64_t downloaded = 0u;
+    int last_pct = -1;
+    bool ok = true;
+
+    for (;;) {
+        if (is_cancelled && is_cancelled(cb_ctx)) {
+            ok = false;
+            break;
+        }
+        int32_t got = sceHttpReadData(req_id, chunk, 32768u);
+        if (got < 0) {
+            if (log) { fprintf(log, "HMBTN CORE UPD: read error (0x%08x)\n", (unsigned)got); fflush(log); }
+            ok = false;
+            break;
+        }
+        if (got == 0)
+            break;
+        if (hdr_got < sizeof hdr64) {
+            const size_t take = (size_t)got < (sizeof hdr64 - hdr_got) ? (size_t)got : (sizeof hdr64 - hdr_got);
+            memcpy(hdr64 + hdr_got, chunk, take);
+            hdr_got += take;
+        }
+        if (fwrite(chunk, 1, (size_t)got, out) != (size_t)got) {
+            ok = false;
+            break;
+        }
+        sha256_update(&sha, chunk, (size_t)got);
+        downloaded += (uint64_t)got;
+
+        if (progress) {
+            int pct = (total_len > 0u) ? (int)((downloaded * 100u) / total_len) : 50;
+            if (pct > 100) pct = 100;
+            if (pct != last_pct) {
+                last_pct = pct;
+                char l1[96], l2[96];
+                snprintf(l1, sizeof l1, "MENGUNDUH HOT-UPDATE %s...", release->tag_name);
+                snprintf(l2, sizeof l2, "%.0f / %.0f KB  [O] BATAL",
+                         (double)downloaded / 1024.0,
+                         (double)(total_len > 0u ? total_len : downloaded) / 1024.0);
+                progress(cb_ctx, l1, l2, pct);
+            }
+        }
+    }
+
+    free(chunk);
+    const bool closed_ok = (fclose(out) == 0);
+    sceHttpDeleteRequest(req_id);
+    sceHttpDeleteConnection(conn_id);
+    ps4_http_session_close(&sess);
+
+    if (!ok || !closed_ok || downloaded < 16384u || downloaded > 8u * 1024u * 1024u ||
+        !elf64_core_validate_header(hdr64, hdr_got)) {
+        if (log) {
+            fprintf(log, "HMBTN CORE UPD: invalid ELF64 core download (bytes=%" PRIu64 ")\n", downloaded);
+            fflush(log);
+        }
+        remove(part_path);
+        return false;
+    }
+    if (release->core_size > 0u && downloaded != release->core_size) {
+        if (log) {
+            fprintf(log, "HMBTN CORE UPD: size mismatch (got %" PRIu64 " expected %" PRIu64 ")\n",
+                    downloaded, release->core_size);
+            fflush(log);
+        }
+        remove(part_path);
+        return false;
+    }
+
+    char actual_sha[65];
+    sha256_final_hex(&sha, actual_sha);
+    if (release->core_sha256[0] && strcmp(actual_sha, release->core_sha256) != 0) {
+        if (log) {
+            fprintf(log, "HMBTN CORE UPD: SHA-256 mismatch (got %.16s expected %.16s)\n",
+                    actual_sha, release->core_sha256);
+            fflush(log);
+        }
+        remove(part_path);
+        return false;
+    }
+
+    remove(dest_path);
+    if (rename(part_path, dest_path) != 0) {
+        if (log) {
+            fprintf(log, "HMBTN CORE UPD: rename failed (errno=%d)\n", errno);
+            fflush(log);
+        }
+        remove(part_path);
+        return false;
+    }
+
+    FILE *vf = fopen(HMBTN_CORE_VER_PATH, "w");
+    if (vf) {
+        fprintf(vf, "%s\n", release->tag_name);
+        fclose(vf);
+    }
+    if (log) {
+        fprintf(log, "HMBTN CORE UPD: hot-updated %s -> %s (%" PRIu64 " bytes, sha=%.16s)\n",
+                release->tag_name, dest_path, downloaded, actual_sha);
+        fflush(log);
+    }
+    return true;
+}
+
 #else
 
 HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
@@ -1706,6 +1904,16 @@ HmbtnSelfUpdateResult hmbtn_ota_download_and_install_pkg_ps4(const HmbtnGithubRe
 {
     (void)release; (void)progress; (void)is_cancelled; (void)cb_ctx; (void)log;
     return HMBTN_SELFUPDATE_FAILED;
+}
+
+bool hmbtn_ota_download_core_ps4(const HmbtnGithubRelease *release,
+                                 HmbtnOtaProgressFn progress,
+                                 HmbtnOtaCancelFn is_cancelled,
+                                 void *cb_ctx,
+                                 FILE *log)
+{
+    (void)release; (void)progress; (void)is_cancelled; (void)cb_ctx; (void)log;
+    return false;
 }
 
 #endif

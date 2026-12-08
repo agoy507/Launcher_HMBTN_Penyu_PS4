@@ -17,6 +17,9 @@ extern "C" {
 #define HMBTN_PKG_TITLE_ID           "HMBT00003"
 #define HMBTN_PKG_FILENAME           "UP0000-HMBT00003_00-HMBTNLAUNCHER001.pkg"
 #define HMBTN_PKG_DEST_PATH          "/data/pkg/" HMBTN_PKG_FILENAME
+#define HMBTN_CORE_FILENAME          "hmbtn_core.elf"
+#define HMBTN_CORE_DEST_PATH         "/data/HMBTN_Launcher/" HMBTN_CORE_FILENAME
+#define HMBTN_CORE_VER_PATH          "/data/HMBTN_Launcher/hmbtn_core.ver"
 
 typedef struct {
     uint32_t version;
@@ -45,8 +48,13 @@ typedef struct {
     char asset_name[128];
     char asset_url[512];
     uint64_t asset_size;
-    char expected_sha256[65]; /* Optional 64-hex SHA-256 extracted from release body */
+    char expected_sha256[65]; /* Optional 64-hex SHA-256 from asset digest or release body */
     bool valid;
+    /* Optional hot-updatable dynamic ELF64 core (zero-PKG instant self-update!) */
+    char core_url[512];
+    uint64_t core_size;
+    char core_sha256[65];
+    bool has_core;
 } HmbtnGithubRelease;
 
 typedef enum {
@@ -116,6 +124,17 @@ HmbtnSelfUpdateResult hmbtn_ota_download_and_install_pkg_ps4(const HmbtnGithubRe
                                                              HmbtnOtaCancelFn is_cancelled,
                                                              void *cb_ctx,
                                                              FILE *log);
+
+/*
+ * Download hot-updatable hmbtn_core.elf (~300 KB) from GitHub Releases, verify
+ * ELF64 x86-64 ET_DYN header + exact size + SHA-256, atomically save to
+ * /data/HMBTN_Launcher/hmbtn_core.elf and record tag in hmbtn_core.ver.
+ */
+bool hmbtn_ota_download_core_ps4(const HmbtnGithubRelease *release,
+                                 HmbtnOtaProgressFn progress,
+                                 HmbtnOtaCancelFn is_cancelled,
+                                 void *cb_ctx,
+                                 FILE *log);
 
 /*
  * Check for updates on PS4 using libSceHttp/libSceSsl/libSceNet and download any

@@ -17,13 +17,14 @@ LLVM_BIN = Path(os.environ.get("LLVM_BIN", r"C:\Program Files\LLVM\bin")).resolv
 
 TITLE_ID = "HMBT00003"
 CONTENT_ID = f"UP0000-{TITLE_ID}_00-HMBTNLAUNCHER001"
-VERSION = "01.14"
+VERSION = "01.15"
 MASTER_VERSION = "01.00"
 TITLE = "Harvest Moon: BTN Launcher"
 TARGET_TRIPLE = "x86_64-pc-freebsd12-elf"
 
-SOURCES = [
+CORE_SOURCES = [
     "src/tinfl.c",
+    "src/elf64_core_loader.c",
     "src/hmbtn_ota.c",
     "src/hmbtn_patcher.c",
     "src/hmbtn_savestate.c",
@@ -50,6 +51,12 @@ SOURCES = [
     "src/platform/ps4/penyu_launcher_video.c",
     "src/platform/ps4/launcher_main.c",
 ]
+
+BOOT_ONLY_SOURCES = [
+    "src/platform/ps4/boot_main.c",
+]
+
+SOURCES = CORE_SOURCES + BOOT_ONLY_SOURCES
 
 TEMPLATE_FILES = [
     "sce_sys/icon0.png",
@@ -89,7 +96,8 @@ def main() -> int:
         if not required.is_file():
             raise FileNotFoundError(f"Required toolchain binary missing: {required}")
 
-    objects: list[Path] = []
+    core_objects: list[Path] = []
+    boot_objects: list[Path] = []
     common_cflags = [
         f"--target={TARGET_TRIPLE}",
         "-std=gnu17",
@@ -109,11 +117,54 @@ def main() -> int:
         "-I", ROOT / "src" / "platform" / "ps4",
     ]
 
-    for rel in SOURCES:
+    for rel in CORE_SOURCES:
         src = ROOT / rel
         obj = obj_dir / (rel.replace("/", "_").replace(".c", ".o"))
         run_cmd([clang, *common_cflags, "-c", src, "-o", obj])
-        objects.append(obj)
+        core_objects.append(obj)
+
+    for rel in BOOT_ONLY_SOURCES:
+        src = ROOT / rel
+        obj = obj_dir / (rel.replace("/", "_").replace(".c", ".o"))
+        run_cmd([clang, *common_cflags, "-c", src, "-o", obj])
+        boot_objects.append(obj)
+
+    objects = core_objects + boot_objects
+
+    # Link hot-updatable dynamic ELF64 core (hmbtn_core.elf)
+    core_elf_path = build_dir / "hmbtn_core.elf"
+    run_cmd([
+        lld,
+        "-m", "elf_x86_64",
+        "-shared",
+        "-Bsymbolic",
+        "--gc-sections",
+        "--export-dynamic",
+        "-o", core_elf_path,
+        *core_objects,
+        "-L", sdk_lib,
+        "-l:libclang_rt.builtins-x86_64.a",
+    ])
+
+    # Verify every single undefined symbol in hmbtn_core.elf exists in boot_main.c!
+    llvm_nm = LLVM_BIN / "llvm-nm.exe"
+    nm_out = subprocess.check_output([str(llvm_nm), "-u", str(core_elf_path)], text=True)
+    undef_syms = sorted({
+        line.split()[-1].strip()
+        for line in nm_out.splitlines()
+        if line.strip().startswith("U ")
+    })
+    boot_src = (ROOT / "src" / "platform" / "ps4" / "boot_main.c").read_text(encoding="utf-8")
+    missing_syms = [
+        s for s in undef_syms
+        if f"SYM_FN({s})" not in boot_src
+        and f"SYM_DATA({s})" not in boot_src
+        and f'"{s}"' not in boot_src
+    ]
+    if missing_syms:
+        raise RuntimeError(f"hmbtn_core.elf imports symbols missing from boot_main.c: {missing_syms}")
+    core_sha = hashlib.sha256(core_elf_path.read_bytes()).hexdigest()
+    print(f"CORE_ELF_OK: {core_elf_path} ({core_elf_path.stat().st_size:,} bytes, {len(undef_syms)} host syms verified, SHA-256: {core_sha})")
 
     elf_path = build_dir / "hmbtn_launcher.elf"
     libraries = [

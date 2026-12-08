@@ -1,10 +1,10 @@
-# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.14)
+# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.15)
 
 Launcher PS4 standalone untuk menjalankan port **Harvest Moon: Back to Nature (Si Penyu)** versi Windows x86-64 (**v2.0+ `hmgame.dll` + `.hmp`** maupun **v1.x `HarvestMoonBTN.exe`**) secara dinamis langsung di PS4 GoldHEN, tanpa perlu mengemas ulang PKG tiap kali ada update game dari Penyu.
 
 - **Title ID**: `HMBT00003`
 - **Content ID**: `UP0000-HMBT00003_00-HMBTNLAUNCHER001`
-- **Versi PKG Terbaru**: `v01.14` (GitHub Release `v1.14.0`)
+- **Versi PKG Terbaru**: `v01.15` (GitHub Release `v1.15.0`, mendukung **Zero-PKG Hot-Update Core `hmbtn_core.elf`**)
 - **Target Hardware**: PS4 / PS4 Pro dengan GoldHEN
 
 ---
@@ -30,7 +30,7 @@ Launcher PS4 standalone untuk menjalankan port **Harvest Moon: Back to Nature (S
 - **Rasterizer Paralel 4-Core HD 2×/3× + Filter Tekstur Halus Tajam (ala DuckStation)**: merender dunia 3D dan karakter di resolusi internal **2× (`852×480`)** atau **3× (`1278×720`)** secara paralel pada **4 core CPU PS4 (`scePthread`)**, dilengkapi kontrol terpisah **`RESOLUSI 3D`** (`2X HD` / `3X HD` / `1X ASLI`) dan **`HALUS TEKSTUR`** (`HALUS TAJAM` anti-alias sprite & 3D tanpa blur / `BILINEAR` / `MATI`) di menu **L3 + R3**.
 - **Save State & Load State (5 Slot)**: simpan dan muat kondisi permainan di tengah gameplay langsung dari menu **L3 + R3** (`SIMPAN / MUAT STATE`), dieksekusi di checkpoint aman `w2c_host_config(0x400)` dengan verifikasi `guest_sp` dan `CRC-32`.
 - **Built-in Game Data Auto-OTA (`libSceHttp` + `libSceSsl`)**: otomatis mengecek `hmbtn-loader.json` saat boot, mengunduh hanya file yang berubah (`hmgame.dll`, `patch_id.hmp`, `patch_en.hmp`) dengan verifikasi SHA-256 penuh dan cache fingerprint lokal (`ota_cache.txt`). Bebas kill-switch remote, aman offline, dan bisa dimatikan dari menu **L3 + R3**.
-- **GitHub Releases Self-Updater (`libSceBgft` + fallback `/data/pkg/`)**: otomatis mendeteksi rilis PKG launcher lebih baru di GitHub saat boot, mengunduh PKG terverifikasi (`\x7fCNT` + ukuran + SHA-256) ke `/data/pkg/`, lalu mencoba auto-install via `libSceBgft` + `libSceAppInstUtil` (dengan fallback aman 1-klik lewat GoldHEN Package Installer).
+- **Zero-PKG Hot-Update Core (`hmbtn_core.elf`, ~300 KB)**: cukup instal PKG `v01.15` sekali saja; setiap rilis launcher berikutnya otomatis mengunduh `hmbtn_core.elf` dari GitHub Releases (terverifikasi header ELF64 + ukuran + SHA-256) ke `/data/HMBTN_Launcher/hmbtn_core.elf` dan **langsung aktif pada boot yang sama** tanpa keluar ke XMB, tanpa Package Installer, dan tanpa menghapus ikon (dengan fallback otomatis ke core bawaan `eboot.bin` jika file rusak). Auto-update game dari server Penyu (`hmgame.dll` + `.hmp`) tetap berjalan penuh seperti biasa.
 - **Native Patcher + Smart Cache**: mendukung `HMBTNHP1` (`.hmp` v2.0+) dan `HMBTNHPS` (`.exe` v1.x) menggunakan disc PS1 USA original (`SLUS-01115`, `disc.bin`) dan membangun ulang `/data/HMBTN_Launcher/cache/` hanya ketika file patch berubah.
 - **Ganti Bahasa Game (`ID` / `EN`) & Bahasa Menu langsung dari Stik**: tanpa perlu edit file manual.
 

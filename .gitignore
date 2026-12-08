@@ -3,6 +3,7 @@ build/
 HMBTN_Launcher/
 *.o
 *.elf
+!releases/hmbtn_core.elf
 *.oelf
 *.gp4
 *.pkg
