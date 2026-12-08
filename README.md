@@ -1,58 +1,214 @@
 # Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.08)
 
-Launcher PS4 standalone yang memiliki **Auto-OTA Downloader bawaan di dalam PKG** (memakai `libSceHttp`/`libSceSsl`/`libSceNet`) untuk mengecek & mengunduh pembaruan `hmgame.dll`, `patch_id.hmp`, dan `patch_en.hmp` langsung ke `/data/HMBTN_Launcher/` tiap kali dibuka (otomatis melewati jika PS4 offline atau tekan **O** untuk skip), lalu memuat biner Windows x86-64 Penyu (v2.0+ maupun v1.x) bersama disc PS1 USA original secara dinamis saat runtime.
+Launcher PS4 standalone untuk menjalankan port **Harvest Moon: Back to Nature (Si Penyu)** versi Windows x86-64 (**v2.0+ `hmgame.dll` + `.hmp`** maupun **v1.x `HarvestMoonBTN.exe`**) secara dinamis langsung di PS4 GoldHEN, tanpa perlu mengemas ulang PKG tiap kali ada update game dari Penyu.
 
-## Fitur Utama (`v01.08`)
-- **GitHub Releases Self-Updater (`libSceHttp` + `libSceBgft`)**: otomatis mengecek rilis PKG terbaru dari GitHub saat boot (saat Auto-Cek Update nyala), mengunduh PKG terverifikasi (`\x7fCNT` + ukuran + SHA-256) ke `/data/pkg/`, lalu mencoba trigger auto-install langsung via `libSceBgft` + `libSceAppInstUtil` (dengan fallback aman 1-klik lewat GoldHEN Package Installer bila BGFT tidak diizinkan).
-- **Save State & Load State (5 Slot)**: simpan & muat posisi game secara instan langsung dari menu in-game **L3 + R3** (`SIMPAN / MUAT STATE`, tersimpan atomik dengan verifikasi CRC-32 & `guest_sp` di `/data/HMBTN_Launcher/states/slot1..5.hst`).
-- **Built-in Auto-OTA Downloader di PS4**: otomatis cek `hmbtn-loader.json` dengan cache SHA-256 lokal (`ota_cache.txt` berbasis ukuran eksak `fseeko/ftello` + fingerprint 12 KB agar kebal mismatch `struct stat` OpenOrbis dan instan saat boot ulang), menampilkan progress bar hanya saat benar-benar mengunduh update atau membangun cache patch, unduh aman ke file sementara `.part` dengan verifikasi SHA-256 penuh, bebas kill-switch remote, aman offline, dan dapat dinyalakan/dimatikan langsung dari menu in-game **L3 + R3** (`AUTO-CEK UPDATE: NYALA/MATI`, tersimpan sebagai `ota=1/0` di `settings.cfg`).
-- **Dynamic PE64 Loader + `ms_abi` Bridge**: mendukung `hmgame.dll` v2.0+ (resolver `.pdata`/AOB/xref otomatis) dan fallback `HarvestMoonBTN.exe` v1.x.
-- **Native `HMBTNHP1` / `HMBTNHPS` Patcher + Smart Cache**: otomatis membangun ulang `/data/HMBTN_Launcher/cache/` hanya saat `.hmp`/`.exe` berubah.
+- **Title ID**: `HMBT00003`
+- **Content ID**: `UP0000-HMBT00003_00-HMBTNLAUNCHER001`
+- **Versi PKG Terbaru**: `v01.08` (GitHub Release `v1.8.0`)
+- **Target Hardware**: PS4 / PS4 Pro dengan GoldHEN
 
-## Struktur Folder di PS4 (`/data/HMBTN_Launcher/`)
+---
 
-### Mode v2.0+ (Otomatis diprioritaskan jika `hmgame.dll` ada)
+## Daftar Isi
+
+1. [Fitur Utama](#fitur-utama)
+2. [Instalasi Pertama Kali di PS4](#instalasi-pertama-kali-di-ps4)
+3. [Struktur Folder Data di PS4](#struktur-folder-data-di-ps4)
+4. [Kontrol & Menu In-Game (L3 + R3)](#kontrol--menu-in-game-l3--r3)
+5. [Save State & Load State (5 Slot)](#save-state--load-state-5-slot)
+6. [Daftar Cheat](#daftar-cheat)
+7. [Auto-Update di PS4 & PC Updater](#auto-update-di-ps4--pc-updater)
+8. [Konfigurasi `settings.cfg`](#konfigurasi-settingscfg)
+9. [Build dari Source](#build-dari-source)
+10. [Dokumentasi Lanjutan](#dokumentasi-lanjutan)
+
+---
+
+## Fitur Utama
+
+- **Dynamic PE64 Loader + `ms_abi` Bridge**: memuat langsung `hmgame.dll` (v2.0+ stripped PE64 via auto-resolver `.pdata`/AOB/xref) atau `HarvestMoonBTN.exe` (v1.x monolith) pada PS4 dengan triple-buffered 1280×720 direct `sceVideoOut` dan widescreen native **16:9**.
+- **Save State & Load State (5 Slot)**: simpan dan muat kondisi permainan di tengah gameplay langsung dari menu **L3 + R3** (`SIMPAN / MUAT STATE`), dieksekusi di checkpoint aman `w2c_host_config(0x400)` dengan verifikasi `guest_sp` dan `CRC-32`.
+- **Built-in Game Data Auto-OTA (`libSceHttp` + `libSceSsl`)**: otomatis mengecek `hmbtn-loader.json` saat boot, mengunduh hanya file yang berubah (`hmgame.dll`, `patch_id.hmp`, `patch_en.hmp`) dengan verifikasi SHA-256 penuh dan cache fingerprint lokal (`ota_cache.txt`). Bebas kill-switch remote, aman offline, dan bisa dimatikan dari menu **L3 + R3**.
+- **GitHub Releases Self-Updater (`libSceBgft` + fallback `/data/pkg/`)**: otomatis mendeteksi rilis PKG launcher lebih baru di GitHub saat boot, mengunduh PKG terverifikasi (`\x7fCNT` + ukuran + SHA-256) ke `/data/pkg/`, lalu mencoba auto-install via `libSceBgft` + `libSceAppInstUtil` (dengan fallback aman 1-klik lewat GoldHEN Package Installer).
+- **Native Patcher + Smart Cache**: mendukung `HMBTNHP1` (`.hmp` v2.0+) dan `HMBTNHPS` (`.exe` v1.x) menggunakan disc PS1 USA original (`SLUS-01115`, `disc.bin`) dan membangun ulang `/data/HMBTN_Launcher/cache/` hanya ketika file patch berubah.
+- **Ganti Bahasa Game (`ID` / `EN`) & Bahasa Menu langsung dari Stik**: tanpa perlu edit file manual.
+
+---
+
+## Instalasi Pertama Kali di PS4
+
+### Prasyarat
+- PS4 dengan **GoldHEN** aktif.
+- File PKG launcher: `UP0000-HMBT00003_00-HMBTNLAUNCHER001.pkg` (dari halaman [GitHub Releases](https://github.com/agoy507/Launcher_HMBTN_Penyu_PS4/releases) atau folder `releases/`).
+- Image disc PS1 original **Harvest Moon: Back to Nature (USA / SLUS-01115)** berformat `.bin` (raw Mode 2 / 2352 byte per sektor — **bukan `.iso`**), diberi nama `disc.bin`.
+
+### Langkah Instalasi
+
+1. **Install PKG Launcher di PS4**
+   - Salin `UP0000-HMBT00003_00-HMBTNLAUNCHER001.pkg` ke USB atau kirim lewat FTP ke `/data/pkg/`.
+   - Di PS4, buka **GoldHEN → Package Installer** lalu install PKG tersebut.
+
+2. **Siapkan Folder `/data/HMBTN_Launcher/` di PS4**
+   - Buat folder `/data/HMBTN_Launcher/disc/` lalu salin `disc.bin` ke dalamnya:
+     ```text
+     /data/HMBTN_Launcher/disc/disc.bin
+     ```
+   - **Jika PS4 terhubung ke internet (Cara Otomatis)**: langsung jalankan **Harvest Moon: BTN Launcher** di PS4 — launcher akan otomatis mengunduh `hmgame.dll` dan `patch_id.hmp` terbaru dari server Penyu, memverifikasi SHA-256, lalu membangun cache patch secara otomatis.
+   - **Jika PS4 offline (Cara Manual / PC Updater)**: jalankan `HMBTN_Updater.bat` di Windows untuk mengunduh `hmgame.dll`, `patch_id.hmp`, dan `patch_en.hmp`, lalu salin (atau kirim via FTP) ke `/data/HMBTN_Launcher/`.
+
+3. **Jalankan Game**
+   - Pada boot pertama (atau setiap kali `.hmp` berubah), launcher akan membangun cache aset di `/data/HMBTN_Launcher/cache/` (muncul progress bar `0%–100%` sekali saja).
+   - Mulai boot ke-2 dan seterusnya, cache langsung `HIT` dan game langsung terbuka tanpa progress bar.
+
+---
+
+## Struktur Folder Data di PS4
+
+Semua data pengguna, save game, state, cache, dan log tersimpan di `/data/HMBTN_Launcher/` (terpisah dari PKG, sehingga update PKG **tidak menghapus save data**):
+
 ```text
 /data/HMBTN_Launcher/
-├── hmgame.dll             <-- Diambil dari %APPDATA%\Penyu\HarvestMoonBTN\code\hmgame.dll
-├── patch_id.hmp           <-- Diambil dari %APPDATA%\Penyu\HarvestMoonBTN\code\patch_id.hmp
-├── patch_en.hmp           <-- Opsional (untuk mode variant=en)
+├── hmgame.dll               # Biner game v2.0+ (otomatis diprioritaskan jika ada)
+├── patch_id.hmp             # Patch bahasa Indonesia v2.0+ (HMBTNHP1)
+├── patch_en.hmp             # Patch bahasa Inggris v2.0+ (opsional / otomatis saat variant=en)
+├── HarvestMoonBTN.exe       # Opsional: fallback mode v1.x monolith (jika hmgame.dll tidak ada)
 ├── disc/
-│   └── disc.bin           <-- Disc PS1 USA original (atau file hasil ekstrak)
-├── cache/                 <-- Otomatis di-patch ulang tiap .hmp berubah
-├── slot1.mcr / slot2.mcr  <-- Memory Card (131,072 byte, auto-create)
-├── settings.cfg           <-- Pengaturan layar, FPS, volume, bahasa, variant=id/en
-└── launcher.log           <-- Log diagnostik lengkap
+│   └── disc.bin             # Disc PS1 USA original (SLUS-01115, 2352 byte/sektor)
+├── cache/
+│   ├── A_FILE.BIN           # Aset hasil patch otomatis
+│   ├── A_FILE.HDT
+│   ├── STR/
+│   └── cache_state.txt      # Penanda CRC/ukuran patch aktif agar tidak patch ulang tiap boot
+├── states/
+│   └── slot1.hst .. slot5.hst  # File Save State (format HMBTNPS4 + CRC-32)
+├── slot1.mcr                # Memory Card PS1 Slot 1 (131,072 byte, auto-create)
+├── slot2.mcr                # Memory Card PS1 Slot 2 (131,072 byte, auto-create)
+├── settings.cfg             # Pengaturan menu, volume, bahasa game, dan toggle OTA
+├── ota_cache.txt            # Cache fingerprint 12 KB + SHA-256 lokal agar cek OTA instan
+└── launcher.log             # Log diagnostik lengkap setiap sesi
 ```
 
-### Mode v1.x (Fallback otomatis jika `hmgame.dll` tidak ada)
-```text
-/data/HMBTN_Launcher/
-├── HarvestMoonBTN.exe     <-- Build v1.x monolith dengan container HMBTNHPS
-└── disc/disc.bin
-```
+---
 
-## Cara Update v2.0+ di Masa Depan (1-Klik OTA Downloader)
+## Kontrol & Menu In-Game (L3 + R3)
 
-Jalankan **`HMBTN_Updater.bat`** (GUI Windows, tanpa perlu install library tambahan) atau lewat CLI:
+### Membuka & Navigasi Menu
+- **Buka / Tutup Menu**: tekan **`L3 + R3`** bersamaan (atau **`L1 + R1 + Touchpad`**).
+- **Navigasi**: **D-Pad Atas/Bawah** pilih baris, **D-Pad Kiri/Kanan** geser opsi, **`X`** konfirmasi/aktifkan, **`O`** kembali/tutup.
+- **Skip OTA saat Boot**: tekan **`O`** saat layar cek update/download tampil.
+
+### Daftar Opsi Menu Utama (`MENU HMBTN - PS4`)
+
+| No | Opsi (ID) | Opsi (EN) | Fungsi |
+|---|---|---|---|
+| 1 | `SIMPAN / MUAT STATE` | `SAVE / LOAD STATE` | Membuka sub-menu Save/Load State (5 slot) |
+| 2 | `TAMPILKAN FPS` | `SHOW FPS` | Menampilkan/menyembunyikan HUD FPS di pojok kiri atas |
+| 3 | `VOLUME` | `VOLUME` | Mengatur volume audio (`SENYAP` / `20%`–`100%`) |
+| 4 | `CHEAT` | `CHEATS` | Membuka sub-menu 8 cheat bawaan `hmgame.dll` |
+| 5 | `BAHASA MENU` | `MENU LANGUAGE` | Mengubah bahasa antarmuka menu L3+R3 (`INDONESIA` / `ENGLISH`) |
+| 6 | `BAHASA GAME` | `GAME LANGUAGE` | Mengubah varian game (`INDONESIA` / `ENGLISH`, berlaku setelah buka ulang game) |
+| 7 | `AUTO-CEK UPDATE` | `AUTO UPDATE` | Menyalakan/mematikan cek OTA & GitHub Self-Update saat boot (`NYALA` / `MATI`) |
+| 8 | `LANJUTKAN GAME` | `RESUME GAME` | Menutup menu dan kembali bermain |
+| 9 | `KELUAR GAME` | `QUIT GAME` | Menyimpan pengaturan lalu keluar rapi ke XMB PS4 |
+
+> Tampilan layar dikunci permanen di mode **Widescreen 16:9 native** (`1280×720` direct VideoOut).
+
+---
+
+## Save State & Load State (5 Slot)
+
+Masuk ke **`L3 + R3` → `SIMPAN / MUAT STATE`**:
+- **SLOT**: tekan Kiri/Kanan atau `X` untuk memilih **Slot 1 sampai 5** (status `[ADA]`/`[KOSONG]` dan ringkasan `SLOTS: 1:OK 2:-- ...` tampil langsung).
+- **SIMPAN STATE**: tekan **`X`** — menu menutup, state disimpan tepat pada frame checkpoint aman (`w2c_host_config(0x400)`), dan muncul notifikasi hijau `STATE N TERSIMPAN!` di pojok kanan atas.
+- **MUAT STATE**: tekan **`X`** — memverifikasi `variant_id`, `pack_crc32`, `guest_sp`, dan `CRC-32` seluruh payload (~21 MB) sebelum menyentuh memori game aktif, lalu memulihkan RAM guest, VRAM, GPU, dan seluruh state audio/SPU/XA.
+
+> Catatan: jika diaktifkan pada adegan yang belum memanggil checkpoint `0x400` (misal beberapa transisi/FMV), permintaan otomatis dibatalkan setelah ~1,5 detik dengan notifikasi `TIDAK BISA DI SCENE INI`. File state dari versi `.hmp` atau bahasa game berbeda otomatis ditolak dengan notifikasi `STATE N TIDAK COCOK` agar tidak merusak permainan.
+
+---
+
+## Daftar Cheat
+
+Masuk ke **`L3 + R3` → `CHEAT`**. Seluruh 8 bitmask diverifikasi langsung terhadap tabel cheat internal `hmgame.dll` (`0x736200`):
+
+| Bitmask | Tipe | Nama (ID) | Nama (EN) |
+|---|---|---|---|
+| `0x0001` | Toggle (`NYALA`/`MATI`) | `STAMINA ANTI LELAH` | `NO TIREDNESS` |
+| `0x0002` | Toggle (`NYALA`/`MATI`) | `EXP ALAT PENUH (100%)` | `MAX TOOL EXP (100%)` |
+| `0x0100` | Sekali pakai (`PAKAI`) | `+50.000 G` | `+50.000 G` |
+| `0x0200` | Sekali pakai (`PAKAI`) | `+100 KAYU` | `+100 LUMBER` |
+| `0x0400` | Sekali pakai (`PAKAI`) | `HATI BACHELORETTE PENUH` | `MAX BACHELORETTE HEARTS` |
+| `0x0800` | Sekali pakai (`PAKAI`) | `+100 PAKAN TERNAK` | `+100 ANIMAL FEED` |
+| `0x1000` | Sekali pakai (`PAKAI`) | `HATI KURCACI PENUH` | `MAX SPRITE HEARTS` |
+| `0x2000` | Sekali pakai (`PAKAI`) | `HATI HEWAN PENUH` | `MAX ANIMAL HEARTS` |
+
+---
+
+## Auto-Update di PS4 & PC Updater
+
+### 1. Auto-Update Langsung di PS4 (Built-in)
+Selama **AUTO-CEK UPDATE** dalam posisi **NYALA** (`ota=1`), setiap kali launcher dibuka:
+1. **GitHub Releases Self-Updater**: mengecek `releases/latest` di repo GitHub ini. Jika ada tag lebih baru dari versi terpasang, muncul pilihan **`[X] UPDATE SEKARANG`** / **`[O] LEWATI`**. Bila dipilih `X`, PKG diunduh ke `/data/pkg/UP0000-HMBT00003_00-HMBTNLAUNCHER001.pkg`, diverifikasi (`\x7fCNT` + ukuran + SHA-256), lalu dicoba auto-install lewat `libSceBgft` (otomatis keluar ke XMB saat antrean install dimulai; jika BGFT ditolak firmware, PKG tetap siap di-install 1 klik lewat GoldHEN Package Installer).
+2. **Game Data Auto-OTA**: mengecek `https://sipenyu.attractively.site/files/hmbtn-loader.json` dan membandingkan SHA-256 lokal lewat cache cepat `ota_cache.txt`. Jika semua sudah terbaru, tidak ada progress bar yang muncul dan game langsung jalan.
+
+### 2. PC OTA Updater & FTP Sync (Alternatif dari Windows)
+Jika PS4 tidak dihubungkan ke internet, gunakan aplikasi pendamping Windows tanpa dependensi tambahan (`HMBTN_Updater.bat` untuk GUI, atau CLI):
 
 ```powershell
+# Cek versi terbaru di server vs lokal
 python E:\PS4\hmbtn-launcher\tools\hmbtn_updater.py --check
+
+# Unduh file yang berubah saja ke folder HMBTN_Launcher/
 python E:\PS4\hmbtn-launcher\tools\hmbtn_updater.py --download
+
+# Unduh lalu langsung kirim ke PS4 lewat GoldHEN FTP
 python E:\PS4\hmbtn-launcher\tools\hmbtn_updater.py --download --push-ps4 --ps4-ip 10.0.0.90
 ```
 
-Alat ini otomatis membaca manifest `hmbtn-loader.json`, membandingkan SHA-256 lokal untuk `hmgame.dll`, `patch_id.hmp`, dan `patch_en.hmp`, hanya mengunduh file yang berubah dengan verifikasi SHA-256, lalu dapat langsung mengirimnya ke `/data/HMBTN_Launcher/` di PS4 lewat FTP.
+---
 
-## Memilih Versi Bahasa Game (`ID` / `EN`) & Kontrol
+## Konfigurasi `settings.cfg`
 
-- Default: **Indonesia (`gameid`, `variant=id`)**. Bisa langsung diganti ke **English (`gameen`, `variant=en`)** dari menu in-game **L3 + R3 → BAHASA GAME** (berlaku setelah buka ulang game).
-- Menu in-game: tekan **L3 + R3** atau **L1 + R1 + Touchpad** (tampilan dikunci widescreen 16:9; opsi **Simpan/Muat State 5 slot**, FPS, volume, 8 cheat sesuai `hmgame.dll`, bahasa menu, **bahasa game ID/EN**, dan toggle **Auto-Cek Update: Nyala/Mati**).
+Tersimpan otomatis di `/data/HMBTN_Launcher/settings.cfg`:
 
-## Build PS4 PKG
+```ini
+screen=0
+fps=0
+volume=100
+lang=0
+ota=1
+variant=id
+```
+
+- `screen`: selalu dikunci `0` (Widescreen 16:9).
+- `fps`: `0` = mati, `1` = tampilkan HUD FPS.
+- `volume`: `0`, `20`, `40`, `60`, `80`, atau `100`.
+- `lang`: bahasa menu L3+R3 (`0` = Indonesia, `1` = English).
+- `ota`: auto-cek update saat boot (`1` = nyala, `0` = mati).
+- `variant`: bahasa game (`id` = Indonesia/`gameid`, `en` = English/`gameen`).
+
+---
+
+## Build dari Source
+
+### Prasyarat Build (Windows 10/11 x64)
+- **OpenOrbis PS4 Toolchain** (default path: `E:\PS4\OpenOrbis\OpenOrbis\PS4Toolchain`, atau atur env `OO_PS4_TOOLCHAIN`).
+- **LLVM Clang + `ld.lld`** (default path: `C:\Program Files\LLVM\bin`, atau atur env `LLVM_BIN`).
+- **Python 3.10+**.
+
+### Perintah Build & Validasi PKG
 
 ```powershell
 python E:\PS4\hmbtn-launcher\build_ps4.py
 ```
 
+Skrip ini otomatis mengompilasi seluruh modul dengan `-std=gnu17 -O3 -march=btver2 -Wall -Wextra -Werror`, menautkan ELF x86-64 FreeBSD12/PS4 dengan `ld.lld --no-undefined`, membungkus `eboot.bin` (`create-fself.exe`), membuat `param.sfo` & `launcher.gp4`, mem-build PKG, dan menjalankan 30/30 pemeriksaan `PkgTool.Core.exe pkg_validate`.
+
 Output PKG: `E:\PS4\hmbtn-launcher\build\UP0000-HMBT00003_00-HMBTNLAUNCHER001.pkg`.
+
+---
+
+## Dokumentasi Lanjutan
+
+- [Arsitektur Teknis & Internals (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — detail PE64 loader, `ms_abi` bridge, format patcher, format save state, OTA/BGFT, dan pengujian WSL.
+- [Panduan Troubleshooting (`docs/TROUBLESHOOTING.md`)](docs/TROUBLESHOOTING.md) — solusi error umum, baca log, izin folder PS4, dan reset cache.
+- [Riwayat Perubahan (`CHANGELOG.md`)](CHANGELOG.md) — catatan lengkap setiap rilis dari `v1.0.0` hingga `v1.8.0`.

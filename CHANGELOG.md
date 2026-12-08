@@ -1,0 +1,31 @@
+# Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
+
+## [v1.8.0] — PKG `v01.08`
+- **Perbaikan Label Cheat**: mencocokkan seluruh 8 label cheat di menu **L3 + R3** dengan tabel bitmask asli `hmgame.dll` (`0x736200`), memperbaiki `0x0002` (*Exp Alat Penuh 100%*), `0x0400` (*Hati Bachelorette Penuh*), dan `0x1000` (*Hati Kurcaci Penuh*).
+- **Ganti Bahasa Game (`ID` / `EN`) di Menu L3 + R3**: menambahkan opsi `BAHASA GAME` (`< INDONESIA >` / `< ENGLISH >`) yang langsung menulis `variant=id/en` ke `settings.cfg` dan menampilkan notifikasi toast restart.
+
+## [v1.7.0] — PKG `v01.07`
+- **Save State & Load State (5 Slot)**: menambahkan sub-menu `SIMPAN / MUAT STATE` di menu **L3 + R3**, dieksekusi aman pada checkpoint `w2c_host_config(0x400)` dengan verifikasi `guest_sp`, `variant_id`, `pack_crc32`, dan `CRC-32` payload atomik ke `/data/HMBTN_Launcher/states/slot1..5.hst`, lengkap dengan notifikasi toast HUD.
+- **GitHub Releases Self-Updater**: menambahkan pengecekan otomatis `releases/latest` GitHub saat boot, pengunduhan PKG dengan redirect follower `302` (`Location:`) dan verifikasi `\x7fCNT` + ukuran + SHA-256 ke `/data/pkg/`, serta auto-install lewat `libSceBgft` + `libSceAppInstUtil` dengan fallback 1-klik ke GoldHEN Package Installer.
+
+## [v1.5.0] — PKG `v01.05`
+- Menghapus opsi `LAYAR` dari menu **L3 + R3** dan mengunci tampilan secara permanen pada widescreen native **16:9** (`SCREEN_WIDE_16_9`).
+
+## [v1.4.0] — PKG `v01.04`
+- **Perbaikan Bug Cache Rebuild Setiap Boot di PS4**: mengganti seluruh pembacaan `stat().st_size` / `fstat().st_size` yang bermasalah akibat mismatch ABI `<bits/stat.h>` OpenOrbis dengan `fseeko(SEEK_END)` + `ftello()` di `hmbtn_patcher.c`.
+- Mengganti cache OTA `ota_cache.txt` dari `(st_size, st_mtime)` ke ukuran eksak + fingerprint FNV-1a 64-bit dari sampel 12 KB agar 100% bebas ketergantungan `struct stat`.
+
+## [v1.3.0] — PKG `v01.03`
+- Menyembunyikan progress bar (`percent = -1`) pada fase status cepat (`CHECKING ONLINE UPDATES...`, `CHECKING GAME FILES...`, `LOADING PE64 MODULE...`) dan cache hit patcher sehingga progress bar hanya tampil saat benar-benar mengunduh atau melakukan patching.
+- Menambahkan cache SHA-256 lokal (`ota_cache.txt`) agar boot ulang tidak menghitung ulang SHA-256 29 MB setiap kali.
+
+## [v1.2.0] — PKG `v01.02`
+- **Built-in Game Data Auto-OTA di PS4**: mengintegrasikan `libSceHttp` + `libSceSsl` + `libSceNet` untuk cek `hmbtn-loader.json` dan unduh atomik terverifikasi SHA-256 langsung dari PS4 (aman offline, tombol `O` untuk skip, mengabaikan kill-switch remote).
+- Menambahkan toggle **`AUTO-CEK UPDATE: NYALA/MATI`** di menu **L3 + R3** (`ota=1/0` di `settings.cfg`) sambil mempertahankan `variant=`.
+
+## [v1.1.0] — PKG `v01.01`
+- **Dukungan Penyu v2.0+**: auto-resolver 45 simbol dari `hmgame.dll` yang di-strip (`.pdata`/AOB/xref), dukungan patch standalone `HMBTNHP1` (`.hmp`), opcode PRNG `0x2e03xxxx` di `w2c_host_config`, dan auto-deteksi dual mode v2.0 / v1.x.
+- Menambahkan aplikasi pendamping Windows **PC OTA Downloader & FTP Sync** (`tools/hmbtn_updater.py` + `HMBTN_Updater.bat`).
+
+## [v1.0.0] — PKG `v01.00`
+- Rilis perdana PS4 Dynamic PE64 Launcher (`HMBT00003`): loader Win64 PE64 + `ms_abi` bridge + patcher `HMBTNHPS` murni C + dekompresor RFC 1950/1951 `tinfl.c` + direct `sceVideoOut` 1280×720 + menu in-game **L3 + R3** (terverifikasi berjalan normal di PS4 asli).
