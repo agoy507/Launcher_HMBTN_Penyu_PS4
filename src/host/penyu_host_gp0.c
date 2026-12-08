@@ -11,7 +11,7 @@
 enum {
     OT_END = 0xffffff,
     OT_MAX_NODES = 200000,
-    GP0_MAX_WORKERS = 4,
+    GP0_MAX_WORKERS = 6,
 };
 
 typedef struct {
@@ -128,6 +128,44 @@ static inline uint16_t sample_tex_filtered_fp(const uint16_t *vram, const uint16
     const unsigned wv0 = wrap_uv(v0, t_mask_y, t_off_y);
     if ((fu | fv) == 0u)
         return sample_tex_fast(vram, palette, tex, wu0, wv0);
+
+    /* Fast 2-texel 1D path when only horizontal or vertical axis crosses a texel boundary. */
+    if (fv == 0u) {
+        const int u1 = (u0 < u_max) ? (u0 + 1) : u0;
+        const uint16_t t0 = sample_tex_fast(vram, palette, tex, wu0, wv0);
+        const uint16_t t1 = sample_tex_fast(vram, palette, tex, wrap_uv(u1, t_mask_x, t_off_x), wv0);
+        if (t0 == t1)
+            return t0;
+        if (t0 && t1) {
+            const uint32_t inv = 256u - fu;
+            const uint32_t r = ((t0 & 31u) * inv + (t1 & 31u) * fu + 128u) >> 8u;
+            const uint32_t g = (((t0 >> 5u) & 31u) * inv + ((t1 >> 5u) & 31u) * fu + 128u) >> 8u;
+            const uint32_t b = (((t0 >> 10u) & 31u) * inv + ((t1 >> 10u) & 31u) * fu + 128u) >> 8u;
+            uint16_t out = (uint16_t)(r | (g << 5u) | (b << 10u));
+            if (((t0 & VRAM_MASK_BIT) ? inv : 0u) + ((t1 & VRAM_MASK_BIT) ? fu : 0u) >= 128u)
+                out |= VRAM_MASK_BIT;
+            return out ? out : 1u;
+        }
+        return (t0 && fu < 128u) ? t0 : ((t1 && fu >= 128u) ? t1 : 0u);
+    }
+    if (fu == 0u) {
+        const int v1 = (v0 < v_max) ? (v0 + 1) : v0;
+        const uint16_t t0 = sample_tex_fast(vram, palette, tex, wu0, wv0);
+        const uint16_t t1 = sample_tex_fast(vram, palette, tex, wu0, wrap_uv(v1, t_mask_y, t_off_y));
+        if (t0 == t1)
+            return t0;
+        if (t0 && t1) {
+            const uint32_t inv = 256u - fv;
+            const uint32_t r = ((t0 & 31u) * inv + (t1 & 31u) * fv + 128u) >> 8u;
+            const uint32_t g = (((t0 >> 5u) & 31u) * inv + ((t1 >> 5u) & 31u) * fv + 128u) >> 8u;
+            const uint32_t b = (((t0 >> 10u) & 31u) * inv + ((t1 >> 10u) & 31u) * fv + 128u) >> 8u;
+            uint16_t out = (uint16_t)(r | (g << 5u) | (b << 10u));
+            if (((t0 & VRAM_MASK_BIT) ? inv : 0u) + ((t1 & VRAM_MASK_BIT) ? fv : 0u) >= 128u)
+                out |= VRAM_MASK_BIT;
+            return out ? out : 1u;
+        }
+        return (t0 && fv < 128u) ? t0 : ((t1 && fv >= 128u) ? t1 : 0u);
+    }
 
     const int u1 = (u0 < u_max) ? (u0 + 1) : u0;
     const int v1 = (v0 < v_max) ? (v0 + 1) : v0;
@@ -328,7 +366,7 @@ static void draw_rectangle_band(Gp0BandCtx *ctx, const uint8_t *bytes, uint32_t 
     const unsigned blend_mode = page >> 5 & 3;
     const uint8_t tex_filter = host->config.tex_filter;
     const bool smooth_sprite = textured && s > 1 && tex_filter > 0u && !offscreen_only;
-    const uint32_t edge_w = (tex_filter >= 2u) ? 90u : 56u;
+    const uint32_t edge_w = 64u;
     uint16_t *vram = penyu_gpu_require_vram(host);
     const uint16_t *palette = vram + texture.clut_y * PENYU_VRAM_WIDTH;
     const bool write_1x = !ctx->hd_band_only || offscreen_only;
@@ -480,6 +518,7 @@ typedef struct {
     bool raw;
     bool semi;
     bool dither;
+    bool is_sprite_quad;
     unsigned blend_mode;
     Gp0Texture texture;
 } Gp0Polygon;
@@ -580,6 +619,7 @@ static void draw_triangle_band(Gp0BandCtx *ctx, const Gp0Polygon *style, Gp0Vert
     const bool hd_target = (s > 1) && (wide_clip || clip_left < 320);
     const bool need_bary = style->smooth || style->textured;
     const uint8_t tex_filter = host->config.tex_filter;
+    const bool filter_tex = (tex_filter == 2u) || (tex_filter == 1u && style->is_sprite_quad);
     const bool use_dither = style->dither && !host->config.disable_dither;
     const int u_min = min_int(a.u, min_int(b.u, c.u));
     const int u_max = max_int(a.u, max_int(b.u, c.u));
@@ -680,36 +720,50 @@ static void draw_triangle_band(Gp0BandCtx *ctx, const Gp0Polygon *style, Gp0Vert
 
             /* Fast specialized branchless opaque textured loop (handles 85%+ of 3D world & sprites). */
             if (is_textured && fast_opaque) {
-                for (; hx < h_right; ++hx, ea += h_step_ea, eb += h_step_eb, ec += h_step_ec) {
-                    if (ea + h_bias_a < 0 || eb + h_bias_b < 0 || ec + h_bias_c < 0)
-                        break;
-                    uint16_t texel;
-                    if (tex_filter > 0u) {
-                        texel = sample_tex_filtered_fp(vram, palette, tex, u_fp, v_fp,
-                                                       u_min, u_max, v_min, v_max,
-                                                       t_mask_x, t_off_x, t_mask_y, t_off_y,
-                                                       tex_filter);
-                    } else {
+                if (!filter_tex) {
+                    for (; hx < h_right; ++hx, ea += h_step_ea, eb += h_step_eb, ec += h_step_ec) {
+                        if (ea + h_bias_a < 0 || eb + h_bias_b < 0 || ec + h_bias_c < 0)
+                            break;
                         int ui = u_fp >> 16;
                         int vi = v_fp >> 16;
                         if (ui < u_min) ui = u_min; else if (ui > u_max) ui = u_max;
                         if (vi < v_min) vi = v_min; else if (vi > v_max) vi = v_max;
-                        texel = sample_tex_fast(vram, palette, tex,
-                                                wrap_uv(ui, t_mask_x, t_off_x),
-                                                wrap_uv(vi, t_mask_y, t_off_y));
-                    }
-                    u_fp += du_fp;
-                    v_fp += dv_fp;
-                    if (texel) {
-                        if (is_raw) {
-                            hd_line[hx] = texel;
-                        } else if (is_smooth) {
-                            hd_line[hx] = modulate_channels(texel, r_fp >> 16, g_fp >> 16, b_fp >> 16);
-                        } else {
-                            hd_line[hx] = modulate_channels(texel, flat_r, flat_g, flat_b);
+                        const uint16_t texel = sample_tex_fast(vram, palette, tex,
+                                                               wrap_uv(ui, t_mask_x, t_off_x),
+                                                               wrap_uv(vi, t_mask_y, t_off_y));
+                        u_fp += du_fp;
+                        v_fp += dv_fp;
+                        if (texel) {
+                            if (is_raw) {
+                                hd_line[hx] = texel;
+                            } else if (is_smooth) {
+                                hd_line[hx] = modulate_channels(texel, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                            } else {
+                                hd_line[hx] = modulate_channels(texel, flat_r, flat_g, flat_b);
+                            }
                         }
+                        if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
                     }
-                    if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
+                } else {
+                    for (; hx < h_right; ++hx, ea += h_step_ea, eb += h_step_eb, ec += h_step_ec) {
+                        if (ea + h_bias_a < 0 || eb + h_bias_b < 0 || ec + h_bias_c < 0)
+                            break;
+                        const uint16_t texel = sample_tex_filtered_fp(vram, palette, tex, u_fp, v_fp,
+                                                                      u_min, u_max, v_min, v_max,
+                                                                      t_mask_x, t_off_x, t_mask_y, t_off_y, 1u);
+                        u_fp += du_fp;
+                        v_fp += dv_fp;
+                        if (texel) {
+                            if (is_raw) {
+                                hd_line[hx] = texel;
+                            } else if (is_smooth) {
+                                hd_line[hx] = modulate_channels(texel, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                            } else {
+                                hd_line[hx] = modulate_channels(texel, flat_r, flat_g, flat_b);
+                            }
+                        }
+                        if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
+                    }
                 }
                 continue;
             }
@@ -723,11 +777,10 @@ static void draw_triangle_band(Gp0BandCtx *ctx, const Gp0Polygon *style, Gp0Vert
                 bool semi = is_semi;
                 if (is_textured) {
                     uint16_t texel;
-                    if (tex_filter > 0u) {
+                    if (filter_tex) {
                         texel = sample_tex_filtered_fp(vram, palette, tex, u_fp, v_fp,
                                                        u_min, u_max, v_min, v_max,
-                                                       t_mask_x, t_off_x, t_mask_y, t_off_y,
-                                                       tex_filter);
+                                                       t_mask_x, t_off_x, t_mask_y, t_off_y, 1u);
                     } else {
                         int ui = u_fp >> 16;
                         int vi = v_fp >> 16;
@@ -805,13 +858,12 @@ static void draw_triangle_band(Gp0BandCtx *ctx, const Gp0Polygon *style, Gp0Vert
                     const float uf = (float)a.u * wa + (float)b.u * wb + (float)c.u * wc;
                     const float vf = (float)a.v * wa + (float)b.v * wb + (float)c.v * wc;
                     uint16_t texel;
-                    if (tex_filter > 0u) {
+                    if (filter_tex) {
                         texel = sample_tex_filtered_fp(vram, palette, style->texture,
                                                        (int32_t)(uf * 65536.0f), (int32_t)(vf * 65536.0f),
                                                        u_min, u_max, v_min, v_max,
                                                        draw.texture_mask_x, draw.texture_offset_x,
-                                                       draw.texture_mask_y, draw.texture_offset_y,
-                                                       tex_filter);
+                                                       draw.texture_mask_y, draw.texture_offset_y, 1u);
                     } else {
                         const unsigned u = wrap_uv((int)uf, draw.texture_mask_x, draw.texture_offset_x);
                         const unsigned v = wrap_uv((int)vf, draw.texture_mask_y, draw.texture_offset_y);
@@ -869,6 +921,19 @@ static void draw_polygon_band(Gp0BandCtx *ctx, const uint8_t *bytes, uint32_t co
     }
     style.blend_mode = page >> 5 & 3;
     style.dither = style.smooth && (ctx->draw.texture_page & 0x200) != 0;
+    if (count == 4 && style.textured) {
+        int qx0 = min_int(min_int(vertices[0].x, vertices[1].x), min_int(vertices[2].x, vertices[3].x));
+        int qx1 = max_int(max_int(vertices[0].x, vertices[1].x), max_int(vertices[2].x, vertices[3].x));
+        int qy0 = min_int(min_int(vertices[0].y, vertices[1].y), min_int(vertices[2].y, vertices[3].y));
+        int qy1 = max_int(max_int(vertices[0].y, vertices[1].y), max_int(vertices[2].y, vertices[3].y));
+        int qu0 = min_int(min_int(vertices[0].u, vertices[1].u), min_int(vertices[2].u, vertices[3].u));
+        int qu1 = max_int(max_int(vertices[0].u, vertices[1].u), max_int(vertices[2].u, vertices[3].u));
+        int qv0 = min_int(min_int(vertices[0].v, vertices[1].v), min_int(vertices[2].v, vertices[3].v));
+        int qv1 = max_int(max_int(vertices[0].v, vertices[1].v), max_int(vertices[2].v, vertices[3].v));
+        /* Character, villager, animal, and crop billboard quads are compact sprites (<=68x88 px). */
+        style.is_sprite_quad = ((qx1 - qx0) <= 68 && (qy1 - qy0) <= 88 &&
+                                (qu1 - qu0) <= 64 && (qv1 - qv0) <= 64);
+    }
     draw_triangle_band(ctx, &style, vertices[0], vertices[1], vertices[2]);
     if (count == 4)
         draw_triangle_band(ctx, &style, vertices[1], vertices[2], vertices[3]);
@@ -1116,11 +1181,18 @@ static void execute_barrier_cmd(PenyuHost *host, const Gp0RecordedCmd *cmd)
  *  4-Core Band-Parallel GP0 Worker Pool (PS4 scePthread pinned to cores 1..3)
  * ============================================================================ */
 
+typedef enum {
+    GP0_JOB_BAND = 0,
+    GP0_JOB_ROWS = 1,
+} Gp0JobKind;
+
 typedef struct {
     Gp0RecordedCmd *cmds;
     size_t cmd_cap;
 
-    /* Current parallel batch descriptor */
+    Gp0JobKind job_kind;
+
+    /* Current parallel GP0 band batch descriptor */
     PenyuHost *job_host;
     const Gp0RecordedCmd *job_cmds;
     size_t job_count;
@@ -1130,6 +1202,12 @@ typedef struct {
     int job_min_hy;
     int job_max_hy;
     int thread_count;
+
+    /* Generic parallel row-slice job descriptor (used by 720p convert/blit) */
+    PenyuParallelRowFn row_fn;
+    void *row_ctx;
+    int row_total;
+    int row_granularity;
 
     /* Band 0 final draw state (copied back to host after batch finishes) */
     PenyuDrawEnv out_draw;
@@ -1156,6 +1234,18 @@ static void run_gp0_band(int band_idx)
 {
     Gp0Pool *p = &g_gp0_pool;
     const int n = p->thread_count;
+    if (p->job_kind == GP0_JOB_ROWS) {
+        const int g = p->row_granularity > 1 ? p->row_granularity : 1;
+        const int blocks = p->row_total / g;
+        const int b0 = (blocks * band_idx) / n;
+        const int b1 = (band_idx + 1 == n) ? blocks : ((blocks * (band_idx + 1)) / n);
+        const int y0 = b0 * g;
+        const int y1 = (band_idx + 1 == n) ? p->row_total : (b1 * g);
+        if (y0 < y1 && p->row_fn)
+            p->row_fn(p->row_ctx, y0, y1);
+        return;
+    }
+
     const int span = p->job_max_hy - p->job_min_hy;
     const int y0 = p->job_min_hy + (span * band_idx) / n;
     const int y1 = p->job_min_hy + (span * (band_idx + 1)) / n;
@@ -1296,12 +1386,48 @@ void penyu_gpu_shutdown_workers(void)
     p->cmd_cap = 0;
 }
 
+void penyu_gpu_parallel_for_rows(int total_rows, int row_granularity,
+                                 PenyuParallelRowFn fn, void *ctx)
+{
+    if (total_rows <= 0 || !fn)
+        return;
+    Gp0Pool *p = &g_gp0_pool;
+#ifdef HMBTN_GP0_USE_ORBIS_THREADS
+    gp0_pool_ensure_init(NULL);
+    if (p->pool_ready && p->thread_count > 1 && total_rows >= p->thread_count * (row_granularity > 1 ? row_granularity : 1)) {
+        p->job_kind = GP0_JOB_ROWS;
+        p->row_fn = fn;
+        p->row_ctx = ctx;
+        p->row_total = total_rows;
+        p->row_granularity = row_granularity > 1 ? row_granularity : 1;
+
+        scePthreadMutexLock(&p->mutex);
+        p->pending_workers = p->thread_count - 1;
+        ++p->generation;
+        scePthreadCondBroadcast(&p->cond_start);
+        scePthreadMutexUnlock(&p->mutex);
+
+        run_gp0_band(0);
+
+        scePthreadMutexLock(&p->mutex);
+        while (p->pending_workers > 0) {
+            scePthreadCondWait(&p->cond_done, &p->mutex);
+        }
+        scePthreadMutexUnlock(&p->mutex);
+        return;
+    }
+#endif
+    (void)row_granularity;
+    (void)p;
+    fn(ctx, 0, total_rows);
+}
+
 static void flush_hd_batch(PenyuHost *host, const Gp0RecordedCmd *cmds, size_t count, int s)
 {
     if (count == 0)
         return;
 
-    /* Find the active HD vertical clip range for balanced 4-band splitting across PS1 double-buffers. */
+    /* Find the active HD vertical clip range for balanced 6-band splitting across PS1 double-buffers. */
     int min_top = host->draw.top;
     int max_bot = min_int(host->draw.bottom, VRAM_Y_MASK) + 1;
     size_t draw_ops = 0;
@@ -1325,6 +1451,7 @@ static void flush_hd_batch(PenyuHost *host, const Gp0RecordedCmd *cmds, size_t c
     }
 
     Gp0Pool *p = &g_gp0_pool;
+    p->job_kind = GP0_JOB_BAND;
     p->job_host = host;
     p->job_cmds = cmds;
     p->job_count = count;

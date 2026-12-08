@@ -94,11 +94,15 @@ void penyu_gpu_fill_base(PenyuHost *host, int x, int y, unsigned width, unsigned
                 wide_line[column] = color;
         }
         if (hd_base && full_wide) {
-            for (int column = 0; column < hd_width; ++column)
-                hd_base[column] = color;
-            for (int sy = 1; sy < s; ++sy)
-                memcpy(hd_base + (size_t)sy * (size_t)hd_width, hd_base,
-                       (size_t)hd_width * sizeof(uint16_t));
+            if (color == 0u) {
+                memset(hd_base, 0, (size_t)hd_width * (size_t)s * sizeof(uint16_t));
+            } else {
+                for (int column = 0; column < hd_width; ++column)
+                    hd_base[column] = color;
+                for (int sy = 1; sy < s; ++sy)
+                    memcpy(hd_base + (size_t)sy * (size_t)hd_width, hd_base,
+                           (size_t)hd_width * sizeof(uint16_t));
+            }
         }
     }
 }

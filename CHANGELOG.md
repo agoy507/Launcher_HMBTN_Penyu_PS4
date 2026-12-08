@@ -1,5 +1,9 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.14.0] — PKG `v01.14`
+- **Optimasi Performa 6-Core Penuh PS4**: menaikkan worker pool GP0 dari 4 → **6 core CPU PS4** (`scePthreadAttrSetaffinity` core 1–5 + main thread), sekaligus memparalelkan konversi RGB555 `hd_vram → frame_buf` dan blit `720p` (`HD 2X` Crisp 1.5× & `HD 3X` 1:1) di ke-6 core.
+- **Mode Default `HALUS TEKSTUR: < KARAKTER >`**: menyaring Sharp-Bilinear **hanya pada quad karakter/hewan/sprite & sprite 2D** (dengan fast path 2-texel 1D untuk garis horizontal/vertikal) tanpa membebani bangunan/tanah 3D yang sudah mulus, memangkas beban CPU filter secara drastis sambil tetap menjaga karakter & dunia sama-sama halus.
+
 ## [v1.13.0] — PKG `v01.13`
 - **Rasterizer GP0 Paralel 4-Core CPU PS4 (`scePthread`)**: membagi daftar Ordering Table (OT) ke 4 horizontal band sejajar yang dipin ke core CPU berbeda (`scePthreadAttrSetaffinity`) dengan fast path opaque bebas cabang, melesatkan FPS **`2X HD`** dan **`3X HD`** drastis di PS4.
 - **Perhalus Karakter & Sprite (`HALUS TEKSTUR: < HALUS TAJAM >`)**: menambahkan filter **Sharp-Bilinear** bebas pembagian (98% kasus opaque) pada poligon 3D/billboard karakter maupun sprite 2D (`draw_rectangle`) yang menjaga bagian tengah texel tetap tajam asli sambil memperhalus tepi transisi antar-piksel (bebas blur, bebas halo hitam, bebas bleed atlas).

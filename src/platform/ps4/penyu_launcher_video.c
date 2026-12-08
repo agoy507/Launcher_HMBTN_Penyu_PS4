@@ -231,10 +231,10 @@ static const char *res_mode_label(int mode, bool english) {
 
 static const char *tex_mode_label(int mode, bool english) {
     switch (mode) {
-    case 0:  return english ? "< SHARP SMOOTH >" : "< HALUS TAJAM >";
-    case 1:  return "< BILINEAR >";
+    case 0:  return english ? "< CHARACTERS >" : "< KARAKTER >";
+    case 1:  return english ? "< ALL (3D+2D) >" : "< SEMUA >";
     case 2:  return english ? "< OFF (CRISP) >" : "< MATI (ASLI) >";
-    default: return english ? "< SHARP SMOOTH >" : "< HALUS TAJAM >";
+    default: return english ? "< CHARACTERS >" : "< KARAKTER >";
     }
 }
 
@@ -1036,6 +1036,30 @@ static bool wide_frame_active(const PenyuLauncherVideo *video, PenyuDisplayEnv d
     return world != 0u && frame >= world && (frame - world) <= wide_frame_grace;
 }
 
+typedef struct {
+    const uint16_t *hd_vram;
+    const uint32_t *lut;
+    uint32_t *frame_buf;
+    int hd_stride;
+    int x_off;
+    int w;
+    int base_y;
+    unsigned int bank_h;
+} HdConvertJob;
+
+static void convert_hd_vram_rows(void *ctx_ptr, int y_begin, int y_end) {
+    const HdConvertJob *j = (const HdConvertJob *)ctx_ptr;
+    const uint32_t *lut = j->lut;
+    for (int hy = y_begin; hy < y_end; ++hy) {
+        const unsigned int sy = (unsigned int)(j->base_y + hy) % j->bank_h;
+        const uint16_t *src = j->hd_vram + (size_t)sy * (size_t)j->hd_stride + j->x_off;
+        uint32_t *dst = j->frame_buf + (size_t)hy * (size_t)j->w;
+        for (int hx = 0; hx < j->w; ++hx) {
+            dst[hx] = lut[src[hx] & 0x7fffu];
+        }
+    }
+}
+
 static void build_frame_buffer(PenyuLauncherVideo *video, PenyuDisplayEnv display,
                                bool has_frame, int *out_w, int *out_h) {
     if (!has_frame) {
@@ -1063,15 +1087,17 @@ static void build_frame_buffer(PenyuLauncherVideo *video, PenyuDisplayEnv displa
         const int w = wide ? hd_stride : (320 * hd_s);
         const int h = display.height * hd_s;
         if (w <= vout_width && h <= vout_height) {
-            for (int hy = 0; hy < h; ++hy) {
-                const unsigned int sy = (unsigned int)((display.y * hd_s) + hy) %
-                                        (unsigned int)(PENYU_VRAM_BANK_HEIGHT * hd_s);
-                const uint16_t *src = video->host->hd_vram + (size_t)sy * (size_t)hd_stride + x_off;
-                uint32_t *dst = video->frame_buf + (size_t)hy * (size_t)w;
-                for (int hx = 0; hx < w; ++hx) {
-                    dst[hx] = lut[src[hx] & 0x7fffu];
-                }
-            }
+            HdConvertJob job = {
+                .hd_vram = video->host->hd_vram,
+                .lut = lut,
+                .frame_buf = video->frame_buf,
+                .hd_stride = hd_stride,
+                .x_off = x_off,
+                .w = w,
+                .base_y = display.y * hd_s,
+                .bank_h = (unsigned int)(PENYU_VRAM_BANK_HEIGHT * hd_s),
+            };
+            penyu_gpu_parallel_for_rows(h, 1, convert_hd_vram_rows, &job);
             *out_w = w;
             *out_h = h;
             return;
@@ -1213,6 +1239,48 @@ static void sharp_3x_hrow(const uint32_t *src, int src_w, uint32_t *dst, int dst
     stretch_row_h_bilinear(src, src_w, dst, dst_w, a_mask);
 }
 
+typedef struct {
+    const uint32_t *frame_buf;
+    uint32_t *fb;
+    int src_w;
+    int dest_x;
+    int dest_y;
+    int dest_w;
+    uint32_t a_mask;
+} HdBlitJob;
+
+static void blit_hd3x_rows(void *ctx_ptr, int dy_begin, int dy_end) {
+    const HdBlitJob *j = (const HdBlitJob *)ctx_ptr;
+    uint32_t local_row[vout_width];
+    const size_t row_bytes = (size_t)vout_width * sizeof(uint32_t);
+    for (int dy = dy_begin; dy < dy_end; ++dy) {
+        const uint32_t *srow = j->frame_buf + (size_t)dy * 1278u;
+        local_row[0] = srow[0];
+        memcpy(local_row + 1, srow, 1278u * sizeof(uint32_t));
+        local_row[1279] = srow[1277];
+        memcpy(j->fb + (size_t)(j->dest_y + dy) * vout_width + j->dest_x, local_row, row_bytes);
+    }
+}
+
+static void blit_hd2x_rows(void *ctx_ptr, int sy_begin, int sy_end) {
+    const HdBlitJob *j = (const HdBlitJob *)ctx_ptr;
+    uint32_t row_a[vout_width];
+    uint32_t row_b[vout_width];
+    uint32_t row_m[vout_width];
+    const size_t row_bytes = (size_t)j->dest_w * sizeof(uint32_t);
+    for (int sy = sy_begin; sy < sy_end; sy += 2) {
+        const int dy = (sy / 2) * 3;
+        crisp_1_5x_hrow(j->frame_buf + (size_t)sy * (size_t)j->src_w, j->src_w, row_a, j->dest_w, j->a_mask);
+        crisp_1_5x_hrow(j->frame_buf + (size_t)(sy + 1) * (size_t)j->src_w, j->src_w, row_b, j->dest_w, j->a_mask);
+        for (int dx = 0; dx < j->dest_w; ++dx) {
+            row_m[dx] = avg50_px(row_a[dx], row_b[dx], j->a_mask);
+        }
+        memcpy(j->fb + (size_t)(j->dest_y + dy + 0) * vout_width + j->dest_x, row_a, row_bytes);
+        memcpy(j->fb + (size_t)(j->dest_y + dy + 1) * vout_width + j->dest_x, row_m, row_bytes);
+        memcpy(j->fb + (size_t)(j->dest_y + dy + 2) * vout_width + j->dest_x, row_b, row_bytes);
+    }
+}
+
 static bool blit_to_vout(PenyuLauncherVideo *video, int src_w, int src_h) {
     const SDL_Rect dest = choose_dest_rect(video, vout_width, vout_height, src_w, src_h);
     if (dest.w <= 0 || dest.h <= 0 || dest.w > max_output_width) {
@@ -1251,32 +1319,22 @@ static bool blit_to_vout(PenyuLauncherVideo *video, int src_w, int src_h) {
 
     if (!video->status_frame_active) {
         if (src_w == 1278 && src_h == 720 && dest.w == 1280 && dest.h == 720) {
-            /* HD 3x exact native 720p fast path: direct 1:1 copy + 1px edge pad. */
-            for (int dy = 0; dy < 720; ++dy) {
-                const uint32_t *srow = video->frame_buf + (size_t)dy * 1278u;
-                row_buf[0] = srow[0];
-                memcpy(row_buf + 1, srow, 1278u * sizeof(uint32_t));
-                row_buf[1279] = srow[1277];
-                uint32_t *dst_row = fb + (size_t)(dest.y + dy) * vout_width + dest.x;
-                memcpy(dst_row, row_buf, row_bytes);
-            }
+            /* HD 3x exact native 720p 6-core parallel direct copy + 1px edge pad. */
+            HdBlitJob job = {
+                .frame_buf = video->frame_buf, .fb = fb,
+                .src_w = src_w, .dest_x = dest.x, .dest_y = dest.y,
+                .dest_w = dest.w, .a_mask = video->a_mask,
+            };
+            penyu_gpu_parallel_for_rows(720, 1, blit_hd3x_rows, &job);
             blitted = true;
         } else if (src_h == 480 && dest.h == 720) {
-            /* HD 2x exact 1.5x crisp path (852x480 or 640x480 -> 1280x720):
-               each pair of rows (r0, r1) emits [r0, avg50(r0,r1), r1]. Zero blur, <1 ms! */
-            uint32_t *row_a = video->row_buf;
-            uint32_t *row_b = video->row_buf_b;
-            uint32_t *row_m = video->row_buf_mid;
-            for (int sy = 0, dy = 0; sy < 480; sy += 2, dy += 3) {
-                crisp_1_5x_hrow(video->frame_buf + (size_t)sy * (size_t)src_w, src_w, row_a, dest.w, video->a_mask);
-                crisp_1_5x_hrow(video->frame_buf + (size_t)(sy + 1) * (size_t)src_w, src_w, row_b, dest.w, video->a_mask);
-                for (int dx = 0; dx < dest.w; ++dx) {
-                    row_m[dx] = avg50_px(row_a[dx], row_b[dx], video->a_mask);
-                }
-                memcpy(fb + (size_t)(dest.y + dy + 0) * vout_width + dest.x, row_a, row_bytes);
-                memcpy(fb + (size_t)(dest.y + dy + 1) * vout_width + dest.x, row_m, row_bytes);
-                memcpy(fb + (size_t)(dest.y + dy + 2) * vout_width + dest.x, row_b, row_bytes);
-            }
+            /* HD 2x exact 1.5x crisp 6-core parallel blit (852x480 or 640x480 -> 1280x720). */
+            HdBlitJob job = {
+                .frame_buf = video->frame_buf, .fb = fb,
+                .src_w = src_w, .dest_x = dest.x, .dest_y = dest.y,
+                .dest_w = dest.w, .a_mask = video->a_mask,
+            };
+            penyu_gpu_parallel_for_rows(480, 2, blit_hd2x_rows, &job);
             blitted = true;
         } else if (src_h == 720 && dest.h == 720) {
             /* HD 3x non-widescreen (960x720 -> 1280x720). */

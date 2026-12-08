@@ -1,10 +1,10 @@
-# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.13)
+# Harvest Moon: Back to Nature — PS4 Dynamic PE64 Launcher (`HMBT00003` v01.14)
 
 Launcher PS4 standalone untuk menjalankan port **Harvest Moon: Back to Nature (Si Penyu)** versi Windows x86-64 (**v2.0+ `hmgame.dll` + `.hmp`** maupun **v1.x `HarvestMoonBTN.exe`**) secara dinamis langsung di PS4 GoldHEN, tanpa perlu mengemas ulang PKG tiap kali ada update game dari Penyu.
 
 - **Title ID**: `HMBT00003`
 - **Content ID**: `UP0000-HMBT00003_00-HMBTNLAUNCHER001`
-- **Versi PKG Terbaru**: `v01.13` (GitHub Release `v1.13.0`)
+- **Versi PKG Terbaru**: `v01.14` (GitHub Release `v1.14.0`)
 - **Target Hardware**: PS4 / PS4 Pro dengan GoldHEN
 
 ---
