@@ -1,5 +1,9 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.16.1] — Konfirmasi Update Game Penyu Sebelum Download (`hmbtn_core.elf`)
+- **Prompt Konfirmasi Update Game Penyu (`[X] UPDATE SEKARANG` / `[O] TUNDA DULU`)**: saat `hmgame.dll` atau `.hmp` di server Penyu lebih baru dan file game lokal sudah tersedia, launcher kini memeriksa daftar update terlebih dahulu lalu menampilkan prompt konfirmasi (lengkap dengan info build `DLL` / `PATCH` baru serta pengingat *Save Diary dulu*). Memilih `[O] TUNDA DULU` langsung melanjutkan game memakai versi lokal tanpa membatalkan Save State yang sedang berjalan; pada instalasi pertama kali ketika file belum ada, unduhan tetap berjalan otomatis.
+- **Perbaikan Auto-Deteksi `LLVM_BIN` di `build_ps4.py`** serta penyeragaman banner versi di seluruh layar status.
+
 ## [v1.16.0] — Full PKG `v01.16` (+ `hmbtn_core.elf`)
 - **Rilis Full PKG Standalone `v01.16` (`APP_VER=01.16`, `builtin=v1.16.0`)**: seluruh peningkatan `v1.15.1–v1.15.5` kini tertanam langsung di dalam `eboot.bin` (siap pakai 100% offline tanpa perlu unduh hot-update setelah install PKG, sekaligus tetap mendukung Zero-PKG Hot-Update untuk rilis berikutnya dan tetap kompatibel 100% bagi pengguna `v01.15` lewat `hmbtn_core.elf`):
   - **Rasterizer 6-Core Strip-Binned GP0 (9× lebih cepat)** + perbaikan bug 50% core idle double-buffer + 1-pass direct HD blit `1.4–2.2 ms` (outdoor `3X HD` naik dari `12 FPS` menjadi `28–54 FPS`, indoor & Map terkunci `59.94 FPS`).

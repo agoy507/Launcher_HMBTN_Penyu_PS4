@@ -15,7 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define LAUNCHER_VERSION_TAG "v1.16.0"
+#define LAUNCHER_VERSION_TAG "v1.16.1"
 #define DATA_ROOT "/data/HMBTN_Launcher"
 #define DLL_V2_PATH DATA_ROOT "/hmgame.dll"
 #define PATCH_ID_V2_PATH DATA_ROOT "/patch_id.hmp"
@@ -255,12 +255,48 @@ static bool on_ota_cancel_check(void *context)
     return penyu_launcher_video_cancel_pressed(launcher.video);
 }
 
+static bool on_ota_confirm(void *context, const HmbtnOtaManifest *mf,
+                           bool dll_update, bool patch_update)
+{
+    (void)context;
+    const bool en = penyu_launcher_video_is_english(launcher.video);
+    const unsigned dll_v = mf ? mf->win_x64.version : 0u;
+    const unsigned patch_v = mf ? (mf->patch_id.present ? mf->patch_id.version : mf->patch_en.version) : 0u;
+
+    char line1[96];
+    if (dll_update && patch_update) {
+        snprintf(line1, sizeof line1,
+                 en ? "NEW PENYU GAME UPDATE: DLL B%u + PATCH B%u"
+                    : "UPDATE GAME PENYU: DLL B%u + PATCH B%u",
+                 dll_v, patch_v);
+    } else if (dll_update) {
+        snprintf(line1, sizeof line1,
+                 en ? "NEW PENYU ENGINE UPDATE: HMGAME.DLL B%u"
+                    : "UPDATE BARU PENYU: HMGAME.DLL B%u",
+                 dll_v);
+    } else {
+        snprintf(line1, sizeof line1,
+                 en ? "NEW PENYU PATCH UPDATE: PATCH B%u"
+                    : "UPDATE BARU PENYU: PATCH B%u",
+                 patch_v);
+    }
+
+    const char *title = en ? "PENYU GAME UPDATE AVAILABLE" : "UPDATE GAME PENYU TERSEDIA";
+    const char *line2 = en ? "SAVE DIARY FIRST! OLD SAVE STATES MAY FAIL."
+                           : "PERHATIAN: SAVE DIARY DULU SEBELUM UPDATE!";
+    const char *line3 = en ? "PRESS [O] TO DEFER & PLAY YOUR LOCAL VERSION."
+                           : "TEKAN [O] UNTUK TUNDA & MAIN VERSI SEKARANG.";
+    const char *footer = en ? "[X] UPDATE NOW    [O] DEFER"
+                            : "[X] UPDATE SEKARANG    [O] TUNDA DULU";
+    return penyu_launcher_video_wait_prompt(launcher.video, title, line1, line2, line3, footer) != 0;
+}
+
 static void on_patch_progress(void *context, const char *status_line, unsigned percent)
 {
     const char *patch_label = context ? (const char *)context : DATA_ROOT;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.15.1",
+        "HMBTN DYNAMIC LAUNCHER " LAUNCHER_VERSION_TAG,
         status_line,
         patch_label,
         "DISC: " DISC_DIRECTORY,
@@ -429,7 +465,7 @@ __attribute__((visibility("default"))) int hmbtn_core_main(int skip_self_update)
 
             const HmbtnOtaResult ota_res = hmbtn_ota_sync_ps4(
                 DATA_ROOT, preferred_variant,
-                on_ota_progress, on_ota_cancel_check, NULL,
+                on_ota_progress, on_ota_cancel_check, on_ota_confirm, NULL,
                 launcher.host.diagnostics);
             fprintf(launcher.host.diagnostics, "HMBTN Launcher: OTA sync result=%d\n", (int)ota_res);
             fflush(launcher.host.diagnostics);
@@ -437,7 +473,7 @@ __attribute__((visibility("default"))) int hmbtn_core_main(int skip_self_update)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.16.0",
+            "HMBTN DYNAMIC LAUNCHER " LAUNCHER_VERSION_TAG,
             "CHECKING GAME FILES...",
             "V2.0: hmgame.dll + patch_id.hmp",
             "V1.X: HarvestMoonBTN.exe",
@@ -502,7 +538,7 @@ __attribute__((visibility("default"))) int hmbtn_core_main(int skip_self_update)
 
         penyu_launcher_video_show_status(
             launcher.video,
-            "HMBTN DYNAMIC LAUNCHER v1.16.0",
+            "HMBTN DYNAMIC LAUNCHER " LAUNCHER_VERSION_TAG,
             "LOADING PE64 MODULE...",
             mode_label,
             layout.from_cache ? "ASSETS: CACHED" : "ASSETS: FRESHLY PATCHED",

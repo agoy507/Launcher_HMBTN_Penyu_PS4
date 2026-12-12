@@ -13,7 +13,22 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent
 SDK = Path(os.environ.get("OO_PS4_TOOLCHAIN", r"E:\PS4\OpenOrbis\OpenOrbis\PS4Toolchain")).resolve()
-LLVM_BIN = Path(os.environ.get("LLVM_BIN", r"C:\Program Files\LLVM\bin")).resolve()
+
+
+def find_llvm_bin() -> Path:
+    env = os.environ.get("LLVM_BIN")
+    if env:
+        return Path(env).resolve()
+    default = Path(r"C:\Program Files\LLVM\bin")
+    if (default / "clang.exe").is_file():
+        return default.resolve()
+    clang_on_path = shutil.which("clang")
+    if clang_on_path:
+        return Path(clang_on_path).resolve().parent
+    return default.resolve()
+
+
+LLVM_BIN = find_llvm_bin()
 
 TITLE_ID = "HMBT00003"
 CONTENT_ID = f"UP0000-{TITLE_ID}_00-HMBTNLAUNCHER001"

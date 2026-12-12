@@ -1054,6 +1054,7 @@ HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
                                   uint32_t preferred_variant,
                                   HmbtnOtaProgressFn progress,
                                   HmbtnOtaCancelFn is_cancelled,
+                                  HmbtnOtaConfirmFn confirm,
                                   void *cb_ctx,
                                   FILE *log)
 {
@@ -1136,7 +1137,9 @@ HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
                 HmbtnOtaHashCache hash_cache;
                 hmbtn_ota_hash_cache_load(cache_path, &hash_cache);
 
-                bool any_updated = false;
+                char dest_paths[3][512];
+                bool needs_update[3] = { false, false, false };
+                size_t update_count = 0u;
                 bool cancelled = false;
                 for (size_t i = 0; i < 3u; ++i) {
                     if (!jobs[i].active)
@@ -1145,11 +1148,10 @@ HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
                         cancelled = true;
                         break;
                     }
-                    char dest[512];
-                    snprintf(dest, sizeof dest, "%s/%s", data_root, jobs[i].local_name);
+                    snprintf(dest_paths[i], sizeof dest_paths[i], "%s/%s", data_root, jobs[i].local_name);
                     char local_sha[65] = {0};
                     bool from_cache = false;
-                    if (hmbtn_ota_hash_cache_get_or_compute(&hash_cache, jobs[i].local_name, dest,
+                    if (hmbtn_ota_hash_cache_get_or_compute(&hash_cache, jobs[i].local_name, dest_paths[i],
                                                             local_sha, &from_cache) &&
                         strcmp(local_sha, jobs[i].entry->sha256) == 0) {
                         if (log) fprintf(log, "HMBTN OTA: %s is UP TO DATE (b%u%s)\n",
@@ -1157,28 +1159,71 @@ HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
                                          from_cache ? ", cached hash" : "");
                         continue;
                     }
+                    needs_update[i] = true;
+                    ++update_count;
+                }
 
-                    char url[512], label[64];
-                    snprintf(url, sizeof url, "%s%s", HMBTN_OTA_BASE_URL, jobs[i].entry->file);
-                    snprintf(label, sizeof label, "%s (b%u)", jobs[i].local_name, jobs[i].entry->version);
-                    if (progress)
-                        progress(cb_ctx, "UPDATE FOUND!", label, 0);
+                bool deferred = false;
+                if (!cancelled && update_count > 0u && confirm) {
+                    char dll_path[512], id_path[512], exe_path[512];
+                    snprintf(dll_path, sizeof dll_path, "%s/hmgame.dll", data_root);
+                    snprintf(id_path, sizeof id_path, "%s/patch_id.hmp", data_root);
+                    snprintf(exe_path, sizeof exe_path, "%s/HarvestMoonBTN.exe", data_root);
+                    const bool have_local_game =
+                        (file_exists_local(dll_path) && (file_exists_local(id_path) || file_exists_local(en_path))) ||
+                        file_exists_local(exe_path);
+                    if (have_local_game) {
+                        const bool dll_upd = needs_update[0];
+                        const bool patch_upd = needs_update[1] || needs_update[2];
+                        if (log) {
+                            fprintf(log, "HMBTN OTA: update ready (dll=%s patch=%s), asking user\n",
+                                    dll_upd ? "yes" : "no", patch_upd ? "yes" : "no");
+                            fflush(log);
+                        }
+                        if (!confirm(cb_ctx, &mf, dll_upd, patch_upd)) {
+                            if (log) {
+                                fprintf(log, "HMBTN OTA: update deferred by user, keeping local game files\n");
+                                fflush(log);
+                            }
+                            deferred = true;
+                        }
+                    }
+                }
 
-                    if (ps4_http_download_verified(tmpl_id, url, dest, jobs[i].entry->sha256,
-                                                   label, progress, is_cancelled, cb_ctx,
-                                                   &cancelled, log)) {
-                        hmbtn_ota_hash_cache_record(&hash_cache, jobs[i].local_name, dest,
-                                                    jobs[i].entry->sha256);
-                        any_updated = true;
-                    } else if (cancelled) {
-                        break;
+                bool any_updated = false;
+                if (!cancelled && !deferred) {
+                    for (size_t i = 0; i < 3u; ++i) {
+                        if (!needs_update[i])
+                            continue;
+                        if (is_cancelled && is_cancelled(cb_ctx)) {
+                            cancelled = true;
+                            break;
+                        }
+
+                        char url[512], label[64];
+                        snprintf(url, sizeof url, "%s%s", HMBTN_OTA_BASE_URL, jobs[i].entry->file);
+                        snprintf(label, sizeof label, "%s (b%u)", jobs[i].local_name, jobs[i].entry->version);
+                        if (progress)
+                            progress(cb_ctx, "UPDATE FOUND!", label, 0);
+
+                        if (ps4_http_download_verified(tmpl_id, url, dest_paths[i], jobs[i].entry->sha256,
+                                                       label, progress, is_cancelled, cb_ctx,
+                                                       &cancelled, log)) {
+                            hmbtn_ota_hash_cache_record(&hash_cache, jobs[i].local_name, dest_paths[i],
+                                                        jobs[i].entry->sha256);
+                            any_updated = true;
+                        } else if (cancelled) {
+                            break;
+                        }
                     }
                 }
 
                 if (hash_cache.dirty)
                     hmbtn_ota_hash_cache_save(cache_path, &hash_cache);
 
-                if (cancelled)
+                if (deferred)
+                    result = HMBTN_OTA_DEFERRED;
+                else if (cancelled)
                     result = HMBTN_OTA_CANCELLED;
                 else
                     result = any_updated ? HMBTN_OTA_UPDATED : HMBTN_OTA_UP_TO_DATE;
@@ -1792,11 +1837,12 @@ HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
                                   uint32_t preferred_variant,
                                   HmbtnOtaProgressFn progress,
                                   HmbtnOtaCancelFn is_cancelled,
+                                  HmbtnOtaConfirmFn confirm,
                                   void *cb_ctx,
                                   FILE *log)
 {
     (void)data_root; (void)preferred_variant; (void)progress;
-    (void)is_cancelled; (void)cb_ctx; (void)log;
+    (void)is_cancelled; (void)confirm; (void)cb_ctx; (void)log;
     return HMBTN_OTA_SKIPPED_OFFLINE;
 }
 

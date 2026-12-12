@@ -41,6 +41,7 @@ typedef enum {
     HMBTN_OTA_UPDATED = 1,
     HMBTN_OTA_SKIPPED_OFFLINE = 2,
     HMBTN_OTA_CANCELLED = 3,
+    HMBTN_OTA_DEFERRED = 4,
 } HmbtnOtaResult;
 
 typedef struct {
@@ -66,6 +67,8 @@ typedef enum {
 
 typedef void (*HmbtnOtaProgressFn)(void *ctx, const char *line1, const char *line2, int percent);
 typedef bool (*HmbtnOtaCancelFn)(void *ctx);
+typedef bool (*HmbtnOtaConfirmFn)(void *ctx, const HmbtnOtaManifest *manifest,
+                                  bool dll_update, bool patch_update);
 
 /* Pure-C SHA-256 helpers (also unit-tested on Linux/WSL). */
 bool hmbtn_sha256_bytes_hex(const uint8_t *data, size_t size, char out_hex[65]);
@@ -139,12 +142,15 @@ bool hmbtn_ota_download_core_ps4(const HmbtnGithubRelease *release,
 /*
  * Check for updates on PS4 using libSceHttp/libSceSsl/libSceNet and download any
  * missing or outdated hmgame.dll / patch_id.hmp / patch_en.hmp into data_root.
+ * When confirm != NULL and runnable local game files already exist, asks the
+ * user before downloading updates so in-progress Save States are not invalidated.
  * Always fails soft (returns HMBTN_OTA_SKIPPED_OFFLINE) if network is unavailable.
  */
 HmbtnOtaResult hmbtn_ota_sync_ps4(const char *data_root,
                                   uint32_t preferred_variant,
                                   HmbtnOtaProgressFn progress,
                                   HmbtnOtaCancelFn is_cancelled,
+                                  HmbtnOtaConfirmFn confirm,
                                   void *cb_ctx,
                                   FILE *log);
 
