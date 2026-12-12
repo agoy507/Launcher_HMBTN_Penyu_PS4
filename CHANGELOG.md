@@ -1,5 +1,8 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.16.4] — Bilinear 4-Tap Penuh *Cell-Cached* + SWAR 64-Bit (`CLUT4` & `CLUT8`) (`hmbtn_core.elf`)
+- **Kembalikan Bilinear 4-Tap 2D Penuh pada Mode `< SEMUA >` + Percepatan *Cell-Cache***: mengganti filter 2-tap `v1.16.3` (yang mengorbankan kehalusan diagonal) dengan filter **bilinear 4-tap 2D penuh** yang meng-cache 4 texel sel `(u0, v0)` (`swar_clut[n00..n11]` di CLUT 4-bit maupun `palette[i]` di CLUT 8-bit) serta kombinator SWAR 64-bit (`swar64_combine4`). Di 3× HD, ~2 dari 3 piksel horizontal melewati pembacaan VRAM & palet sepenuhnya tanpa mengurangi kehalusan 4-arah sama sekali.
+
 ## [v1.16.3] — Filter Adaptif 3D Cepat (`C0` 2-Tap + SWAR 64-Bit + CLUT 8-Bit) (`hmbtn_core.elf`)
 - **Percepatan `HALUS TEKSTUR: < SEMUA >` di `3X HD`**: poligon bangunan/tanah 3D (`!is_sprite_quad`) pada mode `< SEMUA >` kini memakai filter adaptif `C0`-kontinu 2-tap dengan *cell-cache* texel dan kombinator SWAR 64-bit (`swar64_combine2`), sementara sprite karakter tetap memakai Sharp-Bilinear + SWAR 64-bit 4-tap (`swar64_combine4`).
 - **Fast-Path Tekstur CLUT 8-Bit (`depth == 1`)**: menambahkan `sample_clut8_c0_2tap()` untuk mode filter `< SEMUA >` serta fast-path Gouraud 8-bit tanpa filter di `Path 3` agar poligon tanah/atap 8-bit tidak lagi jatuh ke sampler generik.
