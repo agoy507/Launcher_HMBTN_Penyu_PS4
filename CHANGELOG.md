@@ -1,5 +1,9 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.16.5] — Vectorisasi SSE2 Gouraud, *Cell-Cache* Lengkap & Fast-Path Rect CLUT8/SWAR (`hmbtn_core.elf`)
+- **Percepatan 2× Jalur 3D & Sprite Tanpa Mengubah Kualitas 4-Tap**: menambahkan kombinator SSE2 2-piksel tanpa roundtrip stack (`sse2_combine4_modulate_2px`) untuk segitiga Gouraud 4-bit & 8-bit (`is_smooth`), *cell-cache* `(u0, v0)` + SWAR 64-bit (`fetch_tex_cell_swar64`) untuk segitiga *texture-window* (`t_mask != 0`), tekstur 15-bit (`depth == 2`), serta poligon semi-transparan (`is_semi`), dan *cell-cache* `prev_u0` dengan hoist parameter scanline (`rasterize_clut4_const_v_span`) pada sprite `Path 2`.
+- **Fast-Path Persegi (`draw_rectangle_band`)**: pre-komputasi palet LUT 8-bit (`clut256`) untuk persegi 2D CLUT8 serta jalur SWAR 64-bit 4-piksel untuk persegi untextured semi-transparan 50/50 (`blend_mode == 0`).
+
 ## [v1.16.4] — Bilinear 4-Tap Penuh *Cell-Cached* + SWAR 64-Bit (`CLUT4` & `CLUT8`) (`hmbtn_core.elf`)
 - **Kembalikan Bilinear 4-Tap 2D Penuh pada Mode `< SEMUA >` + Percepatan *Cell-Cache***: mengganti filter 2-tap `v1.16.3` (yang mengorbankan kehalusan diagonal) dengan filter **bilinear 4-tap 2D penuh** yang meng-cache 4 texel sel `(u0, v0)` (`swar_clut[n00..n11]` di CLUT 4-bit maupun `palette[i]` di CLUT 8-bit) serta kombinator SWAR 64-bit (`swar64_combine4`). Di 3× HD, ~2 dari 3 piksel horizontal melewati pembacaan VRAM & palet sepenuhnya tanpa mengurangi kehalusan 4-arah sama sekali.
 

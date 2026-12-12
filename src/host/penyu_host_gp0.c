@@ -3,6 +3,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #ifdef HMBTN_PS4
 #include <orbis/libkernel.h>
 #define HMBTN_GP0_USE_ORBIS_THREADS 1
@@ -420,6 +424,37 @@ static void draw_rectangle_band(Gp0BandCtx *ctx, const uint8_t *bytes, uint32_t 
         return;
     }
 
+    /* Fast 64-bit SWAR path for untextured 50/50 semi-transparent HD rectangles (tints / fog / UI shade). */
+    if (!textured && semi_transparent && blend_mode == 0u && !ctx->skip_masked && !write_1x && (s > 1) && !offscreen_only) {
+        const int col_l = max_int(left, -margin);
+        const int col_r = min_int(right, 320 + margin);
+        const int hy0 = max_int(top * s, band_y0);
+        const int hy1 = min_int(bottom * s, band_y1);
+        if (col_l < col_r && hy0 < hy1) {
+            const int hx0 = (col_l + margin) * s;
+            const int hx1 = (col_r + margin) * s;
+            const uint16_t fg1 = solid;
+            const uint64_t fg4 = (uint64_t)fg1 * UINT64_C(0x0001000100010001);
+            const uint64_t m_half = UINT64_C(0x7bde7bde7bde7bde);
+            const uint64_t m_lsb = UINT64_C(0x0421042104210421);
+            const uint64_t m_force = force ? UINT64_C(0x8000800080008000) : (fg4 & UINT64_C(0x8000800080008000));
+            const uint64_t fg_half = fg4 & m_half;
+            for (int hy = hy0; hy < hy1; ++hy) {
+                uint16_t *hl = host->hd_vram + (size_t)hy * (size_t)hd_width;
+                int hx = hx0;
+                for (; hx + 4 <= hx1; hx += 4) {
+                    uint64_t bg4;
+                    memcpy(&bg4, hl + hx, sizeof bg4);
+                    const uint64_t out4 = m_force | ((((bg4 & m_half) + fg_half) >> 1u) + ((bg4 & fg4) & m_lsb));
+                    memcpy(hl + hx, &out4, sizeof out4);
+                }
+                for (; hx < hx1; ++hx)
+                    hl[hx] = blend(hl[hx], fg1, 0u) | force;
+            }
+        }
+        return;
+    }
+
     /* Fast path for 4-bit CLUT opaque HD rectangles (sprites, fonts, dialog boxes, 2D backgrounds). */
     if (textured && !semi_transparent && !ctx->skip_masked && !write_1x && (s > 1) && !offscreen_only &&
         texture.depth == 0u && (draw.texture_mask_x | draw.texture_mask_y) == 0u) {
@@ -494,6 +529,89 @@ static void draw_rectangle_band(Gp0BandCtx *ctx, const uint8_t *bytes, uint32_t 
                     const uint16_t t_rt = ((column + 1 < x + width) && ((clut_mask >> n_rt) & 1u)) ? clut16[n_rt] : 0u;
                     const uint16_t t_up = ((row > y) && ((clut_mask >> n_up) & 1u)) ? clut16[n_up] : 0u;
                     const uint16_t t_dn = ((row + 1 < y + height) && ((clut_mask >> n_dn) & 1u)) ? clut16[n_dn] : 0u;
+
+                    const int hx = (column + margin) * s;
+                    for (int sy = sy_begin; sy < sy_end; ++sy) {
+                        uint16_t *hl = host->hd_vram + (size_t)(hy_base + sy) * (size_t)hd_width + hx;
+                        const uint16_t v_nb = (sy == 0) ? t_up : ((sy == s - 1) ? t_dn : 0u);
+                        const uint16_t c_v = v_nb ? blend_rgb555_weight(base_c, v_nb, edge_w) : base_c;
+                        for (int sx = 0; sx < s; ++sx) {
+                            const uint16_t h_nb = (sx == 0) ? t_lt : ((sx == s - 1) ? t_rt : 0u);
+                            hl[sx] = h_nb ? blend_rgb555_weight(c_v, h_nb, edge_w) : c_v;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    /* Fast path for 8-bit CLUT opaque HD rectangles (portraits, 2D backgrounds, HUD/menus). */
+    if (textured && !semi_transparent && !ctx->skip_masked && !write_1x && (s > 1) && !offscreen_only &&
+        texture.depth == 1u && (draw.texture_mask_x | draw.texture_mask_y) == 0u) {
+        uint16_t clut256[256];
+        bool any_opaque = false;
+        for (unsigned i = 0u; i < 256u; ++i) {
+            const uint16_t raw = palette[(texture.clut_x + i) & VRAM_X_MASK];
+            if (raw) {
+                clut256[i] = ((op & 1u) ? raw : modulate(raw, command)) | force;
+                any_opaque = true;
+            } else {
+                clut256[i] = 0u;
+            }
+        }
+        if (!any_opaque)
+            return;
+
+        const uint16_t *vram_page = vram + (size_t)texture.y * PENYU_VRAM_WIDTH;
+        const unsigned tex_x = texture.x;
+        const int col_l = max_int(left, -margin);
+        const int col_r = min_int(right, 320 + margin);
+        if (col_l >= col_r)
+            return;
+
+        for (int row = top; row < bottom; ++row) {
+            const int hy_base = row * s;
+            const int sy_begin = max_int(0, band_y0 - hy_base);
+            const int sy_end = min_int(s, band_y1 - hy_base);
+            if (sy_begin >= sy_end)
+                continue;
+            const unsigned v = (unsigned)(v_start + (row - y) * v_step) & 255u;
+            const uint16_t *line_c = vram_page + (size_t)v * PENYU_VRAM_WIDTH;
+
+            if (!smooth_sprite) {
+                for (int column = col_l; column < col_r; ++column) {
+                    const unsigned u = (unsigned)(u_start + (column - x) * u_step) & 255u;
+                    const uint16_t packed = line_c[(tex_x + (u >> 1u)) & VRAM_X_MASK];
+                    const uint16_t out_pixel = clut256[(packed >> ((u & 1u) << 3u)) & 255u];
+                    if (!out_pixel)
+                        continue;
+                    const int hx = (column + margin) * s;
+                    for (int sy = sy_begin; sy < sy_end; ++sy) {
+                        uint16_t *hl = host->hd_vram + (size_t)(hy_base + sy) * (size_t)hd_width + hx;
+                        for (int sx = 0; sx < s; ++sx)
+                            hl[sx] = out_pixel;
+                    }
+                }
+            } else {
+                const unsigned v_up = (row > y) ? ((unsigned)(v_start + (row - 1 - y) * v_step) & 255u) : v;
+                const unsigned v_dn = (row + 1 < y + height) ? ((unsigned)(v_start + (row + 1 - y) * v_step) & 255u) : v;
+                const uint16_t *line_u = vram_page + (size_t)v_up * PENYU_VRAM_WIDTH;
+                const uint16_t *line_d = vram_page + (size_t)v_dn * PENYU_VRAM_WIDTH;
+                for (int column = col_l; column < col_r; ++column) {
+                    const unsigned u = (unsigned)(u_start + (column - x) * u_step) & 255u;
+                    const unsigned word_idx = (tex_x + (u >> 1u)) & VRAM_X_MASK;
+                    const unsigned sh = (u & 1u) << 3u;
+                    const uint16_t base_c = clut256[(line_c[word_idx] >> sh) & 255u];
+                    if (!base_c)
+                        continue;
+                    const bool has_lt = (column > x), has_rt = (column + 1 < x + width);
+                    const unsigned u_lt = has_lt ? ((unsigned)(u_start + (column - 1 - x) * u_step) & 255u) : u;
+                    const unsigned u_rt = has_rt ? ((unsigned)(u_start + (column + 1 - x) * u_step) & 255u) : u;
+                    const uint16_t t_lt = has_lt ? clut256[(line_c[(tex_x + (u_lt >> 1u)) & VRAM_X_MASK] >> ((u_lt & 1u) << 3u)) & 255u] : 0u;
+                    const uint16_t t_rt = has_rt ? clut256[(line_c[(tex_x + (u_rt >> 1u)) & VRAM_X_MASK] >> ((u_rt & 1u) << 3u)) & 255u] : 0u;
+                    const uint16_t t_up = (row > y) ? clut256[(line_u[word_idx] >> sh) & 255u] : 0u;
+                    const uint16_t t_dn = (row + 1 < y + height) ? clut256[(line_d[word_idx] >> sh) & 255u] : 0u;
 
                     const int hx = (column + margin) * s;
                     for (int sy = sy_begin; sy < sy_end; ++sy) {
@@ -1487,6 +1605,169 @@ static inline uint16_t swar64_combine2(uint64_t s0, uint64_t s1, uint32_t w)
     return out ? out : 1u;
 }
 
+static inline int fetch_clut4_cell_swar64(const uint16_t *l0, const uint16_t *l1,
+                                          const uint16_t clut16[16], const uint64_t swar_clut[16],
+                                          uint16_t clut_mask, unsigned tex_x,
+                                          int u0, int u_max,
+                                          uint64_t *s00, uint64_t *s10, uint64_t *s01, uint64_t *s11,
+                                          uint16_t *flat_c)
+{
+    const int u1 = u0 + (u0 < u_max);
+    const unsigned ux0 = (tex_x + ((unsigned)u0 >> 2u)) & VRAM_X_MASK;
+    const unsigned ux1 = (tex_x + ((unsigned)u1 >> 2u)) & VRAM_X_MASK;
+    const unsigned sh0 = ((unsigned)u0 & 3u) << 2u;
+    const unsigned sh1 = ((unsigned)u1 & 3u) << 2u;
+    const unsigned n00 = (l0[ux0] >> sh0) & 15u;
+    const unsigned n10 = (l0[ux1] >> sh1) & 15u;
+    const unsigned n01 = (l1[ux0] >> sh0) & 15u;
+    const unsigned n11 = (l1[ux1] >> sh1) & 15u;
+    if (n00 == n10 && n00 == n01 && n00 == n11) {
+        if ((clut_mask >> n00) & 1u) {
+            const uint64_t sw = swar_clut[n00];
+            *flat_c = clut16[n00];
+            *s00 = sw; *s10 = sw; *s01 = sw; *s11 = sw;
+            return 1;
+        }
+        return 0;
+    }
+    if (((clut_mask >> n00) & (clut_mask >> n10) &
+         (clut_mask >> n01) & (clut_mask >> n11) & 1u)) {
+        *s00 = swar_clut[n00]; *s10 = swar_clut[n10];
+        *s01 = swar_clut[n01]; *s11 = swar_clut[n11];
+        return 2;
+    }
+    return 3;
+}
+
+static inline int fetch_clut8_cell_swar64(const uint16_t *l0, const uint16_t *l1,
+                                          const uint16_t *palette, unsigned tex_x, unsigned clut_x,
+                                          int u0, int u_max,
+                                          uint64_t *s00, uint64_t *s10, uint64_t *s01, uint64_t *s11,
+                                          uint16_t *flat_c)
+{
+    const int u1 = u0 + (u0 < u_max);
+    const unsigned ux0 = (tex_x + ((unsigned)u0 >> 1u)) & VRAM_X_MASK;
+    const unsigned ux1 = (tex_x + ((unsigned)u1 >> 1u)) & VRAM_X_MASK;
+    const unsigned sh0 = ((unsigned)u0 & 1u) << 3u;
+    const unsigned sh1 = ((unsigned)u1 & 1u) << 3u;
+    const uint16_t c00 = palette[(clut_x + ((l0[ux0] >> sh0) & 255u)) & VRAM_X_MASK];
+    const uint16_t c10 = palette[(clut_x + ((l0[ux1] >> sh1) & 255u)) & VRAM_X_MASK];
+    const uint16_t c01 = palette[(clut_x + ((l1[ux0] >> sh0) & 255u)) & VRAM_X_MASK];
+    const uint16_t c11 = palette[(clut_x + ((l1[ux1] >> sh1) & 255u)) & VRAM_X_MASK];
+    if (c00 == c10 && c00 == c01 && c00 == c11) {
+        *flat_c = c00;
+        if (c00) {
+            const uint64_t sw = rgb555_to_swar64(c00);
+            *s00 = sw; *s10 = sw; *s01 = sw; *s11 = sw;
+            return 1;
+        }
+        return 0;
+    }
+    if (c00 && c10 && c01 && c11) {
+        *s00 = rgb555_to_swar64(c00); *s10 = rgb555_to_swar64(c10);
+        *s01 = rgb555_to_swar64(c01); *s11 = rgb555_to_swar64(c11);
+        return 2;
+    }
+    return 3;
+}
+
+static inline int fetch_tex_cell_swar64(const uint16_t *vram, const uint16_t *palette,
+                                        Gp0Texture tex, unsigned t_mask_x, unsigned t_off_x,
+                                        unsigned t_mask_y, unsigned t_off_y,
+                                        int u0, int v0, int u_max, int v_max,
+                                        uint64_t *s00, uint64_t *s10, uint64_t *s01, uint64_t *s11,
+                                        uint16_t *flat_c)
+{
+    const int u1 = u0 + (u0 < u_max);
+    const int v1 = v0 + (v0 < v_max);
+    const unsigned wu0 = wrap_uv(u0, t_mask_x, t_off_x);
+    const unsigned wu1 = wrap_uv(u1, t_mask_x, t_off_x);
+    const unsigned wv0 = wrap_uv(v0, t_mask_y, t_off_y);
+    const unsigned wv1 = wrap_uv(v1, t_mask_y, t_off_y);
+    const uint16_t t00 = sample_tex_fast(vram, palette, tex, wu0, wv0);
+    const uint16_t t10 = sample_tex_fast(vram, palette, tex, wu1, wv0);
+    const uint16_t t01 = sample_tex_fast(vram, palette, tex, wu0, wv1);
+    const uint16_t t11 = sample_tex_fast(vram, palette, tex, wu1, wv1);
+    if (t00 == t10 && t00 == t01 && t00 == t11) {
+        *flat_c = t00;
+        return t00 ? 1 : 0;
+    }
+    if (t00 && t10 && t01 && t11) {
+        *s00 = rgb555_to_swar64(t00);
+        *s10 = rgb555_to_swar64(t10);
+        *s01 = rgb555_to_swar64(t01);
+        *s11 = rgb555_to_swar64(t11);
+        return 2;
+    }
+    return 3;
+}
+
+#if defined(__SSE2__)
+static inline uint32_t sse2_combine4_modulate_2px(uint64_t a00, uint64_t a10, uint64_t a01, uint64_t a11,
+                                                  uint64_t b00, uint64_t b10, uint64_t b01, uint64_t b11,
+                                                  uint32_t fu0, uint32_t fv0, uint32_t fu1, uint32_t fv1,
+                                                  int r0, int g0, int b0, int r1, int g1, int b1)
+{
+    const uint32_t iu0 = 256u - fu0, iv0 = 256u - fv0;
+    const uint32_t iu1 = 256u - fu1, iv1 = 256u - fv1;
+    const uint16_t w00_0 = (uint16_t)((iu0 * iv0) >> 8u);
+    const uint16_t w10_0 = (uint16_t)((fu0 * iv0) >> 8u);
+    const uint16_t w01_0 = (uint16_t)((iu0 * fv0) >> 8u);
+    const uint16_t w11_0 = (uint16_t)(256u - w00_0 - w10_0 - w01_0);
+    const uint16_t w00_1 = (uint16_t)((iu1 * iv1) >> 8u);
+    const uint16_t w10_1 = (uint16_t)((fu1 * iv1) >> 8u);
+    const uint16_t w01_1 = (uint16_t)((iu1 * fv1) >> 8u);
+    const uint16_t w11_1 = (uint16_t)(256u - w00_1 - w10_1 - w01_1);
+
+    const __m128i vw00 = _mm_set_epi64x((int64_t)((uint64_t)w00_1 * UINT64_C(0x0001000100010001)),
+                                        (int64_t)((uint64_t)w00_0 * UINT64_C(0x0001000100010001)));
+    const __m128i vw10 = _mm_set_epi64x((int64_t)((uint64_t)w10_1 * UINT64_C(0x0001000100010001)),
+                                        (int64_t)((uint64_t)w10_0 * UINT64_C(0x0001000100010001)));
+    const __m128i vw01 = _mm_set_epi64x((int64_t)((uint64_t)w01_1 * UINT64_C(0x0001000100010001)),
+                                        (int64_t)((uint64_t)w01_0 * UINT64_C(0x0001000100010001)));
+    const __m128i vw11 = _mm_set_epi64x((int64_t)((uint64_t)w11_1 * UINT64_C(0x0001000100010001)),
+                                        (int64_t)((uint64_t)w11_0 * UINT64_C(0x0001000100010001)));
+
+    const __m128i vs00 = _mm_set_epi64x((int64_t)b00, (int64_t)a00);
+    const __m128i vs10 = _mm_set_epi64x((int64_t)b10, (int64_t)a10);
+    const __m128i vs01 = _mm_set_epi64x((int64_t)b01, (int64_t)a01);
+    const __m128i vs11 = _mm_set_epi64x((int64_t)b11, (int64_t)a11);
+
+    const __m128i v_128 = _mm_setr_epi16(128, 128, 128, 0, 128, 128, 128, 0);
+    const __m128i v_semi_thresh = _mm_setr_epi16(0, 0, 0, 127, 0, 0, 0, 127);
+    const __m128i v_semi_mask = _mm_setr_epi16(0, 0, 0, 1, 0, 0, 0, 1);
+    const __m128i v_r1 = _mm_setr_epi16(1, 0, 0, 0, 1, 0, 0, 0);
+    const __m128i v_31 = _mm_setr_epi16(31, 31, 31, 0, 31, 31, 31, 0);
+    const __m128i v_255 = _mm_set1_epi16(255);
+    const __m128i v_zero = _mm_setzero_si128();
+    const __m128i v_pack_mul = _mm_setr_epi16(1, 32, 1024, (int16_t)0x8000, 1, 32, 1024, (int16_t)0x8000);
+
+    const __m128i sum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(vs00, vw00), _mm_mullo_epi16(vs10, vw10)),
+                                      _mm_add_epi16(_mm_mullo_epi16(vs01, vw01), _mm_mullo_epi16(vs11, vw11)));
+    __m128i rgb = _mm_srli_epi16(_mm_add_epi16(sum, v_128), 8);
+    const __m128i semi_flag = _mm_and_si128(_mm_cmpgt_epi16(sum, v_semi_thresh), v_semi_mask);
+    const __m128i comb_pre = _mm_or_si128(rgb, semi_flag);
+    const __m128i nz_fix = _mm_and_si128(_mm_cmpeq_epi16(_mm_sad_epu8(comb_pre, v_zero), v_zero), v_r1);
+    rgb = _mm_or_si128(rgb, nz_fix);
+
+    const __m128i vrgb_raw = _mm_setr_epi16(
+        (int16_t)(r0 < -1 ? -1 : (r0 > 256 ? 256 : r0)),
+        (int16_t)(g0 < -1 ? -1 : (g0 > 256 ? 256 : g0)),
+        (int16_t)(b0 < -1 ? -1 : (b0 > 256 ? 256 : b0)), 0,
+        (int16_t)(r1 < -1 ? -1 : (r1 > 256 ? 256 : r1)),
+        (int16_t)(g1 < -1 ? -1 : (g1 > 256 ? 256 : g1)),
+        (int16_t)(b1 < -1 ? -1 : (b1 > 256 ? 256 : b1)), 0);
+    const __m128i vrgb = _mm_min_epi16(v_255, _mm_max_epi16(v_zero, vrgb_raw));
+    const __m128i mod_rgb = _mm_min_epi16(v_31, _mm_srli_epi16(_mm_mullo_epi16(rgb, vrgb), 7));
+    const __m128i final_lanes = _mm_or_si128(mod_rgb, semi_flag);
+    const __m128i sh = _mm_mullo_epi16(final_lanes, v_pack_mul);
+    const __m128i h1 = _mm_or_si128(sh, _mm_srli_epi32(sh, 16));
+    const __m128i h2 = _mm_or_si128(h1, _mm_srli_epi64(h1, 32));
+    const __m128i packed = _mm_unpacklo_epi16(h2, _mm_srli_si128(h2, 8));
+    return (uint32_t)_mm_cvtsi128_si32(packed);
+}
+#endif
+
 /* Fast 4-bit CLUT pre-modulated filtered sampler for character billboards with constant scanline V. */
 static inline bool sample_clut4_filtered_const_v(const uint16_t *line0, const uint16_t *line1,
                                                  const uint16_t mod_clut[16], const uint64_t swar_clut[16],
@@ -1613,6 +1894,68 @@ static inline bool sample_clut4_filtered_const_v(const uint16_t *line0, const ui
         out |= VRAM_MASK_BIT;
     *out_color = out ? out : 1u;
     return true;
+}
+
+/* Cell-cached Path 2 scanline rasterizer for constant-V character billboards. */
+static inline void rasterize_clut4_const_v_span(const uint16_t *line0, const uint16_t *line1,
+                                                const uint16_t mod_clut[16], const uint64_t swar_clut[16],
+                                                uint16_t clut_mask, unsigned tex_x,
+                                                int32_t u_fp, int32_t du_fp,
+                                                int u_min, int u_max, uint32_t fv, uint8_t mode,
+                                                uint16_t *hd_line, int hx_start, int hx_end)
+{
+    const int32_t u_lo = u_min << 16;
+    const int32_t u_hi = u_max << 16;
+    const uint32_t inv_v = 256u - fv;
+    int prev_u0 = -1;
+    uint64_t s00 = 0u, s10 = 0u, s01 = 0u, s11 = 0u;
+    uint16_t flat_c = 0u;
+    uint16_t base00_c = 0u;
+    int cell_state = 0;
+
+    for (int hx = hx_start; hx < hx_end; ++hx, u_fp += du_fp) {
+        int32_t uc = u_fp - 32768;
+        if (uc < u_lo) uc = u_lo; else if (uc > u_hi) uc = u_hi;
+        int u0 = uc >> 16;
+        uint32_t fu = (uint32_t)((uc >> 8) & 255);
+        if (mode == 1u) {
+            fu = (fu <= 64u) ? 0u : ((fu >= 192u) ? 256u : ((fu - 64u) << 1u));
+            if (fu == 256u) {
+                if (u0 < u_max) ++u0;
+                fu = 0u;
+            }
+        }
+        if (u0 != prev_u0) {
+            prev_u0 = u0;
+            const unsigned n00 = (line0[(tex_x + ((unsigned)u0 >> 2u)) & VRAM_X_MASK] >> (((unsigned)u0 & 3u) << 2u)) & 15u;
+            base00_c = mod_clut[n00];
+            cell_state = fetch_clut4_cell_swar64(line0, line1, mod_clut, swar_clut, clut_mask,
+                                                 tex_x, u0, u_max, &s00, &s10, &s01, &s11, &flat_c);
+        }
+        if (cell_state == 0)
+            continue;
+        if (cell_state == 1) {
+            hd_line[hx] = flat_c;
+            continue;
+        }
+        if (cell_state == 2) {
+            if (fu == 0u) {
+                hd_line[hx] = (fv == 0u) ? base00_c : swar64_combine2(s00, s01, fv);
+                continue;
+            }
+            const uint32_t inv_u = 256u - fu;
+            const uint32_t w00 = (inv_u * inv_v) >> 8u;
+            const uint32_t w10 = (fu    * inv_v) >> 8u;
+            const uint32_t w01 = (inv_u * fv)    >> 8u;
+            hd_line[hx] = swar64_combine4(s00, s10, s01, s11, w00, w10, w01, 256u - w00 - w10 - w01);
+        } else {
+            uint16_t c;
+            if (sample_clut4_filtered_const_v(line0, line1, mod_clut, swar_clut, clut_mask,
+                                              tex_x, u_fp, u_min, u_max, fv, mode, &c)) {
+                hd_line[hx] = c;
+            }
+        }
+    }
 }
 
 static inline bool sample_clut4_filtered_2d(const uint16_t *vram_page,
@@ -1792,13 +2135,13 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
 
             uint16_t *hd_line = host->hd_vram + (size_t)hy * (size_t)hd_width + h_margin;
             const int hx_end = h_left + d_max + 1;
-            for (int hx = h_left + d_min; hx < hx_end; ++hx) {
-                uint16_t c;
-                if (sample_clut4_filtered_const_v(line0, line1, clut16, swar_clut, clut_mask,
-                                                  tex.x, u_fp, u_min, u_max, fv, tex_mode, &c)) {
-                    hd_line[hx] = c;
-                }
-                u_fp += du_fp;
+            const int hx_start = h_left + d_min;
+            if (tex_mode == 2u) {
+                rasterize_clut4_const_v_span(line0, line1, clut16, swar_clut, clut_mask, tex.x,
+                                             u_fp, du_fp, u_min, u_max, fv, 2u, hd_line, hx_start, hx_end);
+            } else {
+                rasterize_clut4_const_v_span(line0, line1, clut16, swar_clut, clut_mask, tex.x,
+                                             u_fp, du_fp, u_min, u_max, fv, 1u, hd_line, hx_start, hx_end);
             }
         }
         return;
@@ -1891,12 +2234,82 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
                 }
             } else if ((use_mod_clut4 || use_raw_clut4) && no_tex_mask) {
                 if (tex_mode == 2u) {
-                    /* True 4-tap 2D bilinear with (u0, v0) cell-cache + 64-bit SWAR combiner. */
+                    /* True 4-tap 2D bilinear with (u0, v0) cell-cache + 64-bit SWAR / 2-px SSE2 Gouraud. */
                     int prev_u0 = -1, prev_v0 = -1;
                     uint64_t s00 = 0u, s10 = 0u, s01 = 0u, s11 = 0u;
                     uint16_t flat_c = 0u;
                     int cell_state = 0; /* 0=empty, 1=flat, 2=all_opaque, 3=alpha_edge */
-                    for (int hx = h_left + d_min; hx < hx_end; ++hx, u_fp += du_fp, v_fp += dv_fp) {
+                    int hx = h_left + d_min;
+#if defined(__SSE2__)
+                    if (is_smooth && !is_raw) {
+                        for (; hx + 1 < hx_end; hx += 2, u_fp += du_fp * 2, v_fp += dv_fp * 2,
+                                                r_fp += dr_fp * 2, g_fp += dg_fp * 2, b_fp += db_fp * 2) {
+                            const int32_t uc0 = u_fp - 32768, vc0 = v_fp - 32768;
+                            const int32_t uc1 = u_fp + du_fp - 32768, vc1 = v_fp + dv_fp - 32768;
+                            const int32_t c_u0 = uc0 < u_lo ? u_lo : (uc0 > u_hi ? u_hi : uc0);
+                            const int32_t c_v0 = vc0 < v_lo ? v_lo : (vc0 > v_hi ? v_hi : vc0);
+                            const int32_t c_u1 = uc1 < u_lo ? u_lo : (uc1 > u_hi ? u_hi : uc1);
+                            const int32_t c_v1 = vc1 < v_lo ? v_lo : (vc1 > v_hi ? v_hi : vc1);
+
+                            const int u0a = c_u0 >> 16, v0a = c_v0 >> 16;
+                            if (u0a != prev_u0 || v0a != prev_v0) {
+                                prev_u0 = u0a; prev_v0 = v0a;
+                                const int v1 = v0a + (v0a < v_max);
+                                const uint16_t *l0 = vram_page + (size_t)(unsigned)v0a * PENYU_VRAM_WIDTH;
+                                const uint16_t *l1 = vram_page + (size_t)(unsigned)v1 * PENYU_VRAM_WIDTH;
+                                cell_state = fetch_clut4_cell_swar64(l0, l1, clut16, swar_clut, clut_mask,
+                                                                     tex_x, u0a, u_max, &s00, &s10, &s01, &s11, &flat_c);
+                            }
+                            const int st_a = cell_state;
+                            const uint64_t a00 = s00, a10 = s10, a01 = s01, a11 = s11;
+
+                            const int u0b = c_u1 >> 16, v0b = c_v1 >> 16;
+                            if (u0b != prev_u0 || v0b != prev_v0) {
+                                prev_u0 = u0b; prev_v0 = v0b;
+                                const int v1 = v0b + (v0b < v_max);
+                                const uint16_t *l0 = vram_page + (size_t)(unsigned)v0b * PENYU_VRAM_WIDTH;
+                                const uint16_t *l1 = vram_page + (size_t)(unsigned)v1 * PENYU_VRAM_WIDTH;
+                                cell_state = fetch_clut4_cell_swar64(l0, l1, clut16, swar_clut, clut_mask,
+                                                                     tex_x, u0b, u_max, &s00, &s10, &s01, &s11, &flat_c);
+                            }
+                            const int st_b = cell_state;
+                            if (st_a == 0 && st_b == 0)
+                                continue;
+                            if ((st_a == 1 || st_a == 2) && (st_b == 1 || st_b == 2)) {
+                                const uint32_t out32 = sse2_combine4_modulate_2px(
+                                    a00, a10, a01, a11, s00, s10, s01, s11,
+                                    (uint32_t)((c_u0 >> 8) & 255), (uint32_t)((c_v0 >> 8) & 255),
+                                    (uint32_t)((c_u1 >> 8) & 255), (uint32_t)((c_v1 >> 8) & 255),
+                                    r_fp >> 16, g_fp >> 16, b_fp >> 16,
+                                    (r_fp + dr_fp) >> 16, (g_fp + dg_fp) >> 16, (b_fp + db_fp) >> 16);
+                                memcpy(hd_line + hx, &out32, sizeof out32);
+                                continue;
+                            }
+                            uint16_t c;
+                            if (st_a == 1 || st_a == 2) {
+                                const uint32_t fu = (uint32_t)((c_u0 >> 8) & 255), fv = (uint32_t)((c_v0 >> 8) & 255);
+                                const uint32_t iu = 256u - fu, iv = 256u - fv;
+                                const uint32_t w00 = (iu * iv) >> 8u, w10 = (fu * iv) >> 8u, w01 = (iu * fv) >> 8u;
+                                c = swar64_combine4(a00, a10, a01, a11, w00, w10, w01, 256u - w00 - w10 - w01);
+                                hd_line[hx] = modulate_channels(c, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                            } else if (st_a == 3 && sample_clut4_filtered_2d(vram_page, clut16, swar_clut, clut_mask, tex_x,
+                                                                               u_fp, v_fp, u_min, u_max, v_min, v_max, 2u, &c)) {
+                                hd_line[hx] = modulate_channels(c, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                            }
+                            if (st_b == 1 || st_b == 2) {
+                                const uint32_t fu = (uint32_t)((c_u1 >> 8) & 255), fv = (uint32_t)((c_v1 >> 8) & 255);
+                                const uint32_t iu = 256u - fu, iv = 256u - fv;
+                                const uint32_t w00 = (iu * iv) >> 8u, w10 = (fu * iv) >> 8u, w01 = (iu * fv) >> 8u;
+                                c = swar64_combine4(s00, s10, s01, s11, w00, w10, w01, 256u - w00 - w10 - w01);
+                                hd_line[hx + 1] = modulate_channels(c, (r_fp + dr_fp) >> 16, (g_fp + dg_fp) >> 16, (b_fp + db_fp) >> 16);
+                            } else if (st_b == 3 && sample_clut4_filtered_2d(vram_page, clut16, swar_clut, clut_mask, tex_x,
+                                                                               u_fp + du_fp, v_fp + dv_fp, u_min, u_max, v_min, v_max, 2u, &c)) {
+                                hd_line[hx + 1] = modulate_channels(c, (r_fp + dr_fp) >> 16, (g_fp + dg_fp) >> 16, (b_fp + db_fp) >> 16);
+                            }
+                        }
+                    }
+#endif
+                    for (; hx < hx_end; ++hx, u_fp += du_fp, v_fp += dv_fp) {
                         const int32_t uc0 = u_fp - 32768;
                         const int32_t vc0 = v_fp - 32768;
                         const int32_t cuc = uc0 < u_lo ? u_lo : (uc0 > u_hi ? u_hi : uc0);
@@ -1906,33 +2319,11 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
                         if (u0 != prev_u0 || v0 != prev_v0) {
                             prev_u0 = u0;
                             prev_v0 = v0;
-                            const int u1 = u0 + (u0 < u_max);
                             const int v1 = v0 + (v0 < v_max);
                             const uint16_t *l0 = vram_page + (size_t)(unsigned)v0 * PENYU_VRAM_WIDTH;
                             const uint16_t *l1 = vram_page + (size_t)(unsigned)v1 * PENYU_VRAM_WIDTH;
-                            const unsigned ux0 = (tex_x + ((unsigned)u0 >> 2u)) & VRAM_X_MASK;
-                            const unsigned ux1 = (tex_x + ((unsigned)u1 >> 2u)) & VRAM_X_MASK;
-                            const unsigned sh0 = ((unsigned)u0 & 3u) << 2u;
-                            const unsigned sh1 = ((unsigned)u1 & 3u) << 2u;
-                            const unsigned n00 = (l0[ux0] >> sh0) & 15u;
-                            const unsigned n10 = (l0[ux1] >> sh1) & 15u;
-                            const unsigned n01 = (l1[ux0] >> sh0) & 15u;
-                            const unsigned n11 = (l1[ux1] >> sh1) & 15u;
-                            if (n00 == n10 && n00 == n01 && n00 == n11) {
-                                if ((clut_mask >> n00) & 1u) {
-                                    cell_state = 1;
-                                    flat_c = clut16[n00];
-                                } else {
-                                    cell_state = 0;
-                                }
-                            } else if (((clut_mask >> n00) & (clut_mask >> n10) &
-                                        (clut_mask >> n01) & (clut_mask >> n11) & 1u)) {
-                                cell_state = 2;
-                                s00 = swar_clut[n00]; s10 = swar_clut[n10];
-                                s01 = swar_clut[n01]; s11 = swar_clut[n11];
-                            } else {
-                                cell_state = 3;
-                            }
+                            cell_state = fetch_clut4_cell_swar64(l0, l1, clut16, swar_clut, clut_mask,
+                                                                 tex_x, u0, u_max, &s00, &s10, &s01, &s11, &flat_c);
                         }
                         if (cell_state == 0) {
                             if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
@@ -1983,13 +2374,87 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
                     }
                 }
             } else if (tex.depth == 1u && no_tex_mask && tex_mode == 2u) {
-                /* True 4-tap 2D bilinear for 8-bit CLUT with (u0, v0) cell-cache + 64-bit SWAR. */
+                /* True 4-tap 2D bilinear for 8-bit CLUT with (u0, v0) cell-cache + 64-bit SWAR / 2-px SSE2 Gouraud. */
                 const unsigned clut_x = tex.clut_x;
                 int prev_u0 = -1, prev_v0 = -1;
                 uint64_t s00 = 0u, s10 = 0u, s01 = 0u, s11 = 0u;
                 uint16_t flat_c = 0u;
                 int cell_state = 0;
-                for (int hx = h_left + d_min; hx < hx_end; ++hx, u_fp += du_fp, v_fp += dv_fp) {
+                int hx = h_left + d_min;
+#if defined(__SSE2__)
+                if (is_smooth && !is_raw) {
+                    for (; hx + 1 < hx_end; hx += 2, u_fp += du_fp * 2, v_fp += dv_fp * 2,
+                                            r_fp += dr_fp * 2, g_fp += dg_fp * 2, b_fp += db_fp * 2) {
+                        const int32_t uc0 = u_fp - 32768, vc0 = v_fp - 32768;
+                        const int32_t uc1 = u_fp + du_fp - 32768, vc1 = v_fp + dv_fp - 32768;
+                        const int32_t c_u0 = uc0 < u_lo ? u_lo : (uc0 > u_hi ? u_hi : uc0);
+                        const int32_t c_v0 = vc0 < v_lo ? v_lo : (vc0 > v_hi ? v_hi : vc0);
+                        const int32_t c_u1 = uc1 < u_lo ? u_lo : (uc1 > u_hi ? u_hi : uc1);
+                        const int32_t c_v1 = vc1 < v_lo ? v_lo : (vc1 > v_hi ? v_hi : vc1);
+
+                        const int u0a = c_u0 >> 16, v0a = c_v0 >> 16;
+                        if (u0a != prev_u0 || v0a != prev_v0) {
+                            prev_u0 = u0a; prev_v0 = v0a;
+                            const int v1 = v0a + (v0a < v_max);
+                            const uint16_t *l0 = vram_page + (size_t)(unsigned)v0a * PENYU_VRAM_WIDTH;
+                            const uint16_t *l1 = vram_page + (size_t)(unsigned)v1 * PENYU_VRAM_WIDTH;
+                            cell_state = fetch_clut8_cell_swar64(l0, l1, palette, tex_x, clut_x,
+                                                                 u0a, u_max, &s00, &s10, &s01, &s11, &flat_c);
+                        }
+                        const int st_a = cell_state;
+                        const uint64_t a00 = s00, a10 = s10, a01 = s01, a11 = s11;
+
+                        const int u0b = c_u1 >> 16, v0b = c_v1 >> 16;
+                        if (u0b != prev_u0 || v0b != prev_v0) {
+                            prev_u0 = u0b; prev_v0 = v0b;
+                            const int v1 = v0b + (v0b < v_max);
+                            const uint16_t *l0 = vram_page + (size_t)(unsigned)v0b * PENYU_VRAM_WIDTH;
+                            const uint16_t *l1 = vram_page + (size_t)(unsigned)v1 * PENYU_VRAM_WIDTH;
+                            cell_state = fetch_clut8_cell_swar64(l0, l1, palette, tex_x, clut_x,
+                                                                 u0b, u_max, &s00, &s10, &s01, &s11, &flat_c);
+                        }
+                        const int st_b = cell_state;
+                        if (st_a == 0 && st_b == 0)
+                            continue;
+                        if ((st_a == 1 || st_a == 2) && (st_b == 1 || st_b == 2)) {
+                            const uint32_t out32 = sse2_combine4_modulate_2px(
+                                a00, a10, a01, a11, s00, s10, s01, s11,
+                                (uint32_t)((c_u0 >> 8) & 255), (uint32_t)((c_v0 >> 8) & 255),
+                                (uint32_t)((c_u1 >> 8) & 255), (uint32_t)((c_v1 >> 8) & 255),
+                                r_fp >> 16, g_fp >> 16, b_fp >> 16,
+                                (r_fp + dr_fp) >> 16, (g_fp + dg_fp) >> 16, (b_fp + db_fp) >> 16);
+                            memcpy(hd_line + hx, &out32, sizeof out32);
+                            continue;
+                        }
+                        uint16_t c;
+                        if (st_a == 1 || st_a == 2) {
+                            const uint32_t fu = (uint32_t)((c_u0 >> 8) & 255), fv = (uint32_t)((c_v0 >> 8) & 255);
+                            const uint32_t iu = 256u - fu, iv = 256u - fv;
+                            const uint32_t w00 = (iu * iv) >> 8u, w10 = (fu * iv) >> 8u, w01 = (iu * fv) >> 8u;
+                            c = swar64_combine4(a00, a10, a01, a11, w00, w10, w01, 256u - w00 - w10 - w01);
+                            hd_line[hx] = modulate_channels(c, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                        } else if (st_a == 3) {
+                            c = sample_tex_filtered_fp(vram, palette, tex, u_fp, v_fp,
+                                                       u_min, u_max, v_min, v_max, 0u, 0u, 0u, 0u, 2u);
+                            if (c)
+                                hd_line[hx] = modulate_channels(c, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                        }
+                        if (st_b == 1 || st_b == 2) {
+                            const uint32_t fu = (uint32_t)((c_u1 >> 8) & 255), fv = (uint32_t)((c_v1 >> 8) & 255);
+                            const uint32_t iu = 256u - fu, iv = 256u - fv;
+                            const uint32_t w00 = (iu * iv) >> 8u, w10 = (fu * iv) >> 8u, w01 = (iu * fv) >> 8u;
+                            c = swar64_combine4(s00, s10, s01, s11, w00, w10, w01, 256u - w00 - w10 - w01);
+                            hd_line[hx + 1] = modulate_channels(c, (r_fp + dr_fp) >> 16, (g_fp + dg_fp) >> 16, (b_fp + db_fp) >> 16);
+                        } else if (st_b == 3) {
+                            c = sample_tex_filtered_fp(vram, palette, tex, u_fp + du_fp, v_fp + dv_fp,
+                                                       u_min, u_max, v_min, v_max, 0u, 0u, 0u, 0u, 2u);
+                            if (c)
+                                hd_line[hx + 1] = modulate_channels(c, (r_fp + dr_fp) >> 16, (g_fp + dg_fp) >> 16, (b_fp + db_fp) >> 16);
+                        }
+                    }
+                }
+#endif
+                for (; hx < hx_end; ++hx, u_fp += du_fp, v_fp += dv_fp) {
                     const int32_t uc0 = u_fp - 32768;
                     const int32_t vc0 = v_fp - 32768;
                     const int32_t cuc = uc0 < u_lo ? u_lo : (uc0 > u_hi ? u_hi : uc0);
@@ -1999,28 +2464,11 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
                     if (u0 != prev_u0 || v0 != prev_v0) {
                         prev_u0 = u0;
                         prev_v0 = v0;
-                        const int u1 = u0 + (u0 < u_max);
                         const int v1 = v0 + (v0 < v_max);
                         const uint16_t *l0 = vram_page + (size_t)(unsigned)v0 * PENYU_VRAM_WIDTH;
                         const uint16_t *l1 = vram_page + (size_t)(unsigned)v1 * PENYU_VRAM_WIDTH;
-                        const unsigned ux0 = (tex_x + ((unsigned)u0 >> 1u)) & VRAM_X_MASK;
-                        const unsigned ux1 = (tex_x + ((unsigned)u1 >> 1u)) & VRAM_X_MASK;
-                        const unsigned s0 = ((unsigned)u0 & 1u) << 3u;
-                        const unsigned s1 = ((unsigned)u1 & 1u) << 3u;
-                        const uint16_t c00 = palette[(clut_x + ((l0[ux0] >> s0) & 255u)) & VRAM_X_MASK];
-                        const uint16_t c10 = palette[(clut_x + ((l0[ux1] >> s1) & 255u)) & VRAM_X_MASK];
-                        const uint16_t c01 = palette[(clut_x + ((l1[ux0] >> s0) & 255u)) & VRAM_X_MASK];
-                        const uint16_t c11 = palette[(clut_x + ((l1[ux1] >> s1) & 255u)) & VRAM_X_MASK];
-                        if (c00 == c10 && c00 == c01 && c00 == c11) {
-                            cell_state = c00 ? 1 : 0;
-                            flat_c = c00;
-                        } else if (c00 && c10 && c01 && c11) {
-                            cell_state = 2;
-                            s00 = rgb555_to_swar64(c00); s10 = rgb555_to_swar64(c10);
-                            s01 = rgb555_to_swar64(c01); s11 = rgb555_to_swar64(c11);
-                        } else {
-                            cell_state = 3;
-                        }
+                        cell_state = fetch_clut8_cell_swar64(l0, l1, palette, tex_x, clut_x,
+                                                             u0, u_max, &s00, &s10, &s01, &s11, &flat_c);
                     }
                     if (cell_state == 0) {
                         if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
@@ -2050,6 +2498,56 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
                     if (is_raw) hd_line[hx] = c;
                     else if (is_smooth) hd_line[hx] = modulate_channels(c, r_fp >> 16, g_fp >> 16, b_fp >> 16);
                     else hd_line[hx] = modulate_channels(c, flat_r, flat_g, flat_b);
+                    if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
+                }
+            } else if (tex_mode == 2u) {
+                /* True 4-tap 2D bilinear with cell-cache + SWAR64 for texture-window / 15-bit triangles. */
+                int prev_u0 = -1, prev_v0 = -1;
+                uint64_t s00 = 0u, s10 = 0u, s01 = 0u, s11 = 0u;
+                uint16_t flat_c = 0u;
+                int cell_state = 0;
+                for (int hx = h_left + d_min; hx < hx_end; ++hx, u_fp += du_fp, v_fp += dv_fp) {
+                    const int32_t uc0 = u_fp - 32768;
+                    const int32_t vc0 = v_fp - 32768;
+                    const int32_t cuc = uc0 < u_lo ? u_lo : (uc0 > u_hi ? u_hi : uc0);
+                    const int32_t cvc = vc0 < v_lo ? v_lo : (vc0 > v_hi ? v_hi : vc0);
+                    const int u0 = cuc >> 16;
+                    const int v0 = cvc >> 16;
+                    if (u0 != prev_u0 || v0 != prev_v0) {
+                        prev_u0 = u0;
+                        prev_v0 = v0;
+                        cell_state = fetch_tex_cell_swar64(vram, palette, tex,
+                                                           t_mask_x, t_off_x, t_mask_y, t_off_y,
+                                                           u0, v0, u_max, v_max,
+                                                           &s00, &s10, &s01, &s11, &flat_c);
+                    }
+                    if (cell_state == 0) {
+                        if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
+                        continue;
+                    }
+                    uint16_t texel;
+                    if (cell_state == 1) {
+                        texel = flat_c;
+                    } else if (cell_state == 2) {
+                        const uint32_t fu = (uint32_t)((cuc >> 8) & 255);
+                        const uint32_t fv = (uint32_t)((cvc >> 8) & 255);
+                        const uint32_t inv_u = 256u - fu, inv_v = 256u - fv;
+                        const uint32_t w00 = (inv_u * inv_v) >> 8u;
+                        const uint32_t w10 = (fu    * inv_v) >> 8u;
+                        const uint32_t w01 = (inv_u * fv)    >> 8u;
+                        texel = swar64_combine4(s00, s10, s01, s11, w00, w10, w01, 256u - w00 - w10 - w01);
+                    } else {
+                        texel = sample_tex_filtered_fp(vram, palette, tex, u_fp, v_fp,
+                                                       u_min, u_max, v_min, v_max,
+                                                       t_mask_x, t_off_x, t_mask_y, t_off_y, 2u);
+                        if (!texel) {
+                            if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
+                            continue;
+                        }
+                    }
+                    if (is_raw) hd_line[hx] = texel;
+                    else if (is_smooth) hd_line[hx] = modulate_channels(texel, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                    else hd_line[hx] = modulate_channels(texel, flat_r, flat_g, flat_b);
                     if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
                 }
             } else {
@@ -2149,6 +2647,66 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
         }
         uint16_t *hd_line = host->hd_vram + (size_t)hy * (size_t)hd_width + h_margin;
         const int hx_end = h_left + d_max + 1;
+        if (is_textured && filter_tex && tex_mode == 2u) {
+            const int32_t u_lo = u_min << 16, u_hi = u_max << 16;
+            const int32_t v_lo = v_min << 16, v_hi = v_max << 16;
+            int prev_u0 = -1, prev_v0 = -1;
+            uint64_t s00 = 0u, s10 = 0u, s01 = 0u, s11 = 0u;
+            uint16_t flat_c = 0u;
+            int cell_state = 0;
+            for (int hx = h_left + d_min; hx < hx_end; ++hx, u_fp += du_fp, v_fp += dv_fp) {
+                const int32_t uc0 = u_fp - 32768;
+                const int32_t vc0 = v_fp - 32768;
+                const int32_t cuc = uc0 < u_lo ? u_lo : (uc0 > u_hi ? u_hi : uc0);
+                const int32_t cvc = vc0 < v_lo ? v_lo : (vc0 > v_hi ? v_hi : vc0);
+                const int u0 = cuc >> 16;
+                const int v0 = cvc >> 16;
+                if (u0 != prev_u0 || v0 != prev_v0) {
+                    prev_u0 = u0;
+                    prev_v0 = v0;
+                    cell_state = fetch_tex_cell_swar64(vram, palette, tex,
+                                                       t_mask_x, t_off_x, t_mask_y, t_off_y,
+                                                       u0, v0, u_max, v_max,
+                                                       &s00, &s10, &s01, &s11, &flat_c);
+                }
+                if (cell_state == 0) {
+                    if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
+                    continue;
+                }
+                uint16_t texel;
+                if (cell_state == 1) {
+                    texel = flat_c;
+                } else if (cell_state == 2) {
+                    const uint32_t fu = (uint32_t)((cuc >> 8) & 255);
+                    const uint32_t fv = (uint32_t)((cvc >> 8) & 255);
+                    const uint32_t inv_u = 256u - fu, inv_v = 256u - fv;
+                    const uint32_t w00 = (inv_u * inv_v) >> 8u;
+                    const uint32_t w10 = (fu    * inv_v) >> 8u;
+                    const uint32_t w01 = (inv_u * fv)    >> 8u;
+                    texel = swar64_combine4(s00, s10, s01, s11, w00, w10, w01, 256u - w00 - w10 - w01);
+                } else {
+                    texel = sample_tex_filtered_fp(vram, palette, tex, u_fp, v_fp,
+                                                   u_min, u_max, v_min, v_max,
+                                                   t_mask_x, t_off_x, t_mask_y, t_off_y, 2u);
+                    if (!texel) {
+                        if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
+                        continue;
+                    }
+                }
+                bool semi = is_semi && ((texel & VRAM_MASK_BIT) != 0);
+                uint16_t color;
+                if (is_raw) {
+                    color = texel;
+                } else if (is_smooth) {
+                    color = modulate_channels(texel, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                    r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp;
+                } else {
+                    color = modulate_channels(texel, flat_r, flat_g, flat_b);
+                }
+                write_geometry_pixel_ctx(&bctx, hd_line + hx, color, semi, blend_mode);
+            }
+            continue;
+        }
         for (int hx = h_left + d_min; hx < hx_end; ++hx) {
             uint16_t color;
             bool semi = is_semi;
