@@ -15,7 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define LAUNCHER_VERSION_TAG "v1.16.1"
+#define LAUNCHER_VERSION_TAG "v1.16.2"
 #define DATA_ROOT "/data/HMBTN_Launcher"
 #define DLL_V2_PATH DATA_ROOT "/hmgame.dll"
 #define PATCH_ID_V2_PATH DATA_ROOT "/patch_id.hmp"
@@ -230,7 +230,7 @@ static void on_ota_progress(void *context, const char *line1, const char *line2,
     (void)context;
     penyu_launcher_video_show_status(
         launcher.video,
-        "HMBTN DYNAMIC LAUNCHER v1.15.1",
+        "HMBTN DYNAMIC LAUNCHER " LAUNCHER_VERSION_TAG,
         line1,
         line2,
         "SERVER: sipenyu.attractively.site",

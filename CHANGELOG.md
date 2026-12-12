@@ -1,5 +1,9 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.16.2] — Optimasi GP0 3D + Direct Blit FPS HUD (`hmbtn_core.elf`)
+- **Jalur 1-Pass Direct VideoOut Tetap Aktif Saat `TAMPILKAN FPS` / Toast Menyala**: `try_direct_hd_vout_present()` tidak lagi turun ke fallback 2-pass (`frame_buf` + barrier tambahan) saat HUD FPS atau toast aktif; badge FPS/toast dirender ke baris strip RAM lokal (`39` baris atas saja) lalu disalin langsung ke framebuffer (`blit` tetap ~1.8 ms).
+- **Optimasi Rasterizer GP0 6-Core (`penyu_host_gp0.c`)**: mengganti hitung ulang barycentric `float` per scanline dengan stepping `int64_t` `32.32` eksak di seluruh jalur segitiga, mempromosikan segitiga Gouraud berwarna seragam ke LUT `mod_clut4`, menambah cache `RAW_CLUT4` & fast-path bilinear 4-bit `sample_clut4_filtered_2d()` (mempercepat mode `HALUS TEKSTUR: SEMUA` & Gouraud 3D), fast-path Gouraud untextured, fast-path persegi 4-bit CLUT + cache tetangga untuk sprite 2D, serta SWAR 50% semi-transparent `blend()` dan breakdown waktu sub-fase `ot` di `launcher.log`.
+
 ## [v1.16.1] — Konfirmasi Update Game Penyu Sebelum Download (`hmbtn_core.elf`)
 - **Prompt Konfirmasi Update Game Penyu (`[X] UPDATE SEKARANG` / `[O] TUNDA DULU`)**: saat `hmgame.dll` atau `.hmp` di server Penyu lebih baru dan file game lokal sudah tersedia, launcher kini memeriksa daftar update terlebih dahulu lalu menampilkan prompt konfirmasi (lengkap dengan info build `DLL` / `PATCH` baru serta pengingat *Save Diary dulu*). Memilih `[O] TUNDA DULU` langsung melanjutkan game memakai versi lokal tanpa membatalkan Save State yang sedang berjalan; pada instalasi pertama kali ketika file belum ada, unduhan tetap berjalan otomatis.
 - **Perbaikan Auto-Deteksi `LLVM_BIN` di `build_ps4.py`** serta penyeragaman banner versi di seluruh layar status.

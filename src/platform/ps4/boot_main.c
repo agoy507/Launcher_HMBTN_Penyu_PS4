@@ -29,7 +29,7 @@
 /* Built-in fallback core compiled right into eboot.bin (unbrickable safety net). */
 extern int hmbtn_core_main(int skip_self_update);
 
-#define BOOT_BUILTIN_VERSION "v1.16.1"
+#define BOOT_BUILTIN_VERSION "v1.16.2"
 #define BOOT_DATA_ROOT       "/data/HMBTN_Launcher"
 #define BOOT_SETTINGS_PATH   BOOT_DATA_ROOT "/settings.cfg"
 #define BOOT_LOG_PATH        BOOT_DATA_ROOT "/launcher.log"

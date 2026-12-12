@@ -1386,8 +1386,107 @@ static void direct_blit_hd2x_rows(void *ctx_ptr, int sy_begin, int sy_end) {
     }
 }
 
+static void render_direct_hud_overlay(PenyuLauncherVideo *video, const HdDirectBlitJob *j,
+                                      uint32_t *fb, const SDL_Rect *dest, int hd_s) {
+    if (!video->frame_buf || (!video->show_fps && (video->toast_frames == 0u || !video->toast_text[0]))) {
+        return;
+    }
+    const int ui_w = dest->w / 3; /* 426 (1278px) for 16:9 or 320 (960px) for 4:3 */
+    const int pbw = ui_w * 3;
+    const int x_adj = (dest->w == 1280) ? 1 : 0;
+    const int y_beg = 18; /* UI y = 6..18 -> HD pixels 18..56 (inclusive 18..56 = 39 rows) */
+    const int y_end = 57;
+
+    if (hd_s == 3) {
+        const size_t row_bytes = (size_t)pbw * sizeof(uint32_t);
+        for (int dy = y_beg; dy < y_end; ++dy) {
+            const unsigned int sy = (unsigned int)(j->base_y + dy) % j->bank_h;
+            const uint16_t *srow = j->hd_vram + (size_t)sy * (size_t)j->hd_stride + j->x_off;
+            uint32_t *dst = video->frame_buf + (size_t)dy * (size_t)pbw;
+            if (j->src_w == pbw) {
+                for (int hx = 0; hx < pbw; ++hx) {
+                    dst[hx] = j->lut[srow[hx] & 0x7fffu];
+                }
+            } else {
+                for (int hx = 0; hx < pbw; ++hx) {
+                    dst[hx] = j->lut[srow[hx < j->src_w ? hx : (j->src_w - 1)] & 0x7fffu];
+                }
+            }
+            (void)row_bytes;
+        }
+    } else {
+        uint32_t raw_a[852];
+        uint32_t raw_b[852];
+        uint32_t row_a[vout_width];
+        uint32_t row_b[vout_width];
+        for (int sy = 12; sy < 38; sy += 2) {
+            const unsigned int ry0 = (unsigned int)(j->base_y + sy) % j->bank_h;
+            const unsigned int ry1 = (unsigned int)(j->base_y + sy + 1) % j->bank_h;
+            const uint16_t *s0 = j->hd_vram + (size_t)ry0 * (size_t)j->hd_stride + j->x_off;
+            const uint16_t *s1 = j->hd_vram + (size_t)ry1 * (size_t)j->hd_stride + j->x_off;
+            for (int hx = 0; hx < j->src_w; ++hx) {
+                raw_a[hx] = j->lut[s0[hx] & 0x7fffu];
+                raw_b[hx] = j->lut[s1[hx] & 0x7fffu];
+            }
+            crisp_1_5x_hrow(raw_a, j->src_w, row_a, dest->w, j->a_mask);
+            crisp_1_5x_hrow(raw_b, j->src_w, row_b, dest->w, j->a_mask);
+            const int dy = (sy / 2) * 3;
+            uint32_t *d0 = video->frame_buf + (size_t)(dy + 0) * (size_t)pbw;
+            uint32_t *d1 = video->frame_buf + (size_t)(dy + 1) * (size_t)pbw;
+            uint32_t *d2 = video->frame_buf + (size_t)(dy + 2) * (size_t)pbw;
+            memcpy(d0, row_a + x_adj, (size_t)pbw * sizeof(uint32_t));
+            for (int dx = 0; dx < pbw; ++dx) {
+                d1[dx] = avg50_px(row_a[dx + x_adj], row_b[dx + x_adj], j->a_mask);
+            }
+            memcpy(d2, row_b + x_adj, (size_t)pbw * sizeof(uint32_t));
+        }
+    }
+
+    const int prev_ui_scale = video->ui_scale;
+    video->ui_scale = 3;
+    const bool drew_fps = video->show_fps;
+    const bool drew_toast = (video->toast_frames > 0u && video->toast_text[0] != '\0');
+    draw_fps_hud(video, video->frame_buf, ui_w, 20);
+    draw_toast_hud(video, video->frame_buf, ui_w, 20);
+    video->ui_scale = prev_ui_scale;
+
+    if (drew_fps) {
+        char label[24];
+        snprintf(label, sizeof label, "FPS: %.1f", video->live_fps);
+        const int pad_w = (int)strlen(label) * 6 + 8;
+        const int bx0 = 6 * 3;
+        int bw_px = pad_w * 3;
+        if (bx0 + bw_px > pbw) {
+            bw_px = pbw - bx0;
+        }
+        if (bw_px > 0) {
+            const size_t copy_bytes = (size_t)bw_px * sizeof(uint32_t);
+            for (int dy = y_beg; dy < y_end; ++dy) {
+                memcpy(fb + (size_t)(dest->y + dy) * vout_width + dest->x + x_adj + bx0,
+                       video->frame_buf + (size_t)dy * (size_t)pbw + bx0, copy_bytes);
+            }
+        }
+    }
+    if (drew_toast) {
+        const int pad_w = (int)strlen(video->toast_text) * 6 + 10;
+        const int tx = ui_w - pad_w - 6;
+        const int tx_px = tx > 0 ? (tx * 3) : 0;
+        int tw_px = pad_w * 3;
+        if (tx_px + tw_px > pbw) {
+            tw_px = pbw - tx_px;
+        }
+        if (tw_px > 0) {
+            const size_t copy_bytes = (size_t)tw_px * sizeof(uint32_t);
+            for (int dy = y_beg; dy < y_end; ++dy) {
+                memcpy(fb + (size_t)(dest->y + dy) * vout_width + dest->x + x_adj + tx_px,
+                       video->frame_buf + (size_t)dy * (size_t)pbw + tx_px, copy_bytes);
+            }
+        }
+    }
+}
+
 static bool try_direct_hd_vout_present(PenyuLauncherVideo *video, PenyuDisplayEnv display) {
-    if (!video->vout_active || video->menu_visible || video->show_fps || video->toast_frames > 0u ||
+    if (!video->vout_active || video->menu_visible ||
         video->status_frame_active || !video->host->hd_vram || display.rgb24 ||
         display.x != 0 || display.width != 320 || display.height != 240) {
         return false;
@@ -1451,6 +1550,9 @@ static bool try_direct_hd_vout_present(PenyuLauncherVideo *video, PenyuDisplayEn
         penyu_gpu_parallel_for_rows(720, 1, direct_blit_hd3x_rows, &job);
     } else {
         penyu_gpu_parallel_for_rows(480, 2, direct_blit_hd2x_rows, &job);
+    }
+    if (video->show_fps || video->toast_frames > 0u) {
+        render_direct_hud_overlay(video, &job, fb, &dest, hd_s);
     }
     const int32_t rc = sceVideoOutSubmitFlip(video->vout_handle, buf_idx,
                                              ORBIS_VIDEO_OUT_FLIP_VSYNC, 0);
@@ -1688,14 +1790,24 @@ static void record_presentation(PenyuLauncherVideo *video) {
         const uint64_t ot_us = penyu_gpu_consume_draw_ot_us(&ot_calls);
         uint32_t total_tris = 0, filt_tris = 0;
         penyu_gpu_consume_tri_stats(&total_tris, &filt_tris);
-        const double ot_ms = video->fps_frames ? ((double)ot_us / 1000.0 / (double)video->fps_frames) : 0.0;
-        const double bl_ms = video->fps_frames ? ((double)video->blit_us_accum / 1000.0 / (double)video->fps_frames) : 0.0;
+        PenyuGpuOtStats ot_st = {0};
+        penyu_gpu_consume_ot_stats(&ot_st);
+        const double inv_frames = video->fps_frames ? (1.0 / (1000.0 * (double)video->fps_frames)) : 0.0;
+        const double ot_ms = (double)ot_us * inv_frames;
+        const double w_ms = (double)ot_st.walk_us * inv_frames;
+        const double b_ms = (double)ot_st.bar_us * inv_frames;
+        const double p_ms = (double)ot_st.prep_us * inv_frames;
+        const double r_ms = (double)ot_st.band_us * inv_frames;
+        const double bl_ms = (double)video->blit_us_accum * inv_frames;
         const uint32_t tri_pf = video->fps_frames ? (total_tris / video->fps_frames) : 0u;
         const uint32_t flt_pf = video->fps_frames ? (filt_tris / video->fps_frames) : 0u;
+        const uint32_t rect_pf = video->fps_frames ? (ot_st.rects / video->fps_frames) : 0u;
         FILE *log = diagnostics(video);
-        fprintf(log, "HMBTN PS4 presented %u frames in %.3f s (%.2f FPS | ot=%.1fms/%u blit=%.1fms tri=%u/%u thr=%d res=%d tex=%d)\n",
+        fprintf(log,
+                "HMBTN PS4 presented %u frames in %.3f s (%.2f FPS | ot=%.1fms/%u [w=%.1f b=%.1f/%u p=%.1f r=%.1f] blit=%.1fms tri=%u/%u rect=%u thr=%d res=%d tex=%d)\n",
                 video->fps_frames, seconds, video->fps_frames / seconds,
-                ot_ms, ot_calls, bl_ms, tri_pf, flt_pf, penyu_gpu_worker_count(),
+                ot_ms, ot_calls, w_ms, b_ms, ot_st.barriers, p_ms, r_ms,
+                bl_ms, tri_pf, flt_pf, rect_pf, penyu_gpu_worker_count(),
                 video->res_mode, video->tex_mode);
         fflush(log);
         video->fps_frames = 0;
