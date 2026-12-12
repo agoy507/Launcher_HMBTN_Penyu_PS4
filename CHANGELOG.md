@@ -1,5 +1,9 @@
 # Changelog — HMBTN PS4 Dynamic PE64 Launcher (`HMBT00003`)
 
+## [v1.16.3] — Filter Adaptif 3D Cepat (`C0` 2-Tap + SWAR 64-Bit + CLUT 8-Bit) (`hmbtn_core.elf`)
+- **Percepatan `HALUS TEKSTUR: < SEMUA >` di `3X HD`**: poligon bangunan/tanah 3D (`!is_sprite_quad`) pada mode `< SEMUA >` kini memakai filter adaptif `C0`-kontinu 2-tap dengan *cell-cache* texel dan kombinator SWAR 64-bit (`swar64_combine2`), sementara sprite karakter tetap memakai Sharp-Bilinear + SWAR 64-bit 4-tap (`swar64_combine4`).
+- **Fast-Path Tekstur CLUT 8-Bit (`depth == 1`)**: menambahkan `sample_clut8_c0_2tap()` untuk mode filter `< SEMUA >` serta fast-path Gouraud 8-bit tanpa filter di `Path 3` agar poligon tanah/atap 8-bit tidak lagi jatuh ke sampler generik.
+
 ## [v1.16.2] — Optimasi GP0 3D + Direct Blit FPS HUD (`hmbtn_core.elf`)
 - **Jalur 1-Pass Direct VideoOut Tetap Aktif Saat `TAMPILKAN FPS` / Toast Menyala**: `try_direct_hd_vout_present()` tidak lagi turun ke fallback 2-pass (`frame_buf` + barrier tambahan) saat HUD FPS atau toast aktif; badge FPS/toast dirender ke baris strip RAM lokal (`39` baris atas saja) lalu disalin langsung ke framebuffer (`blit` tetap ~1.8 ms).
 - **Optimasi Rasterizer GP0 6-Core (`penyu_host_gp0.c`)**: mengganti hitung ulang barycentric `float` per scanline dengan stepping `int64_t` `32.32` eksak di seluruh jalur segitiga, mempromosikan segitiga Gouraud berwarna seragam ke LUT `mod_clut4`, menambah cache `RAW_CLUT4` & fast-path bilinear 4-bit `sample_clut4_filtered_2d()` (mempercepat mode `HALUS TEKSTUR: SEMUA` & Gouraud 3D), fast-path Gouraud untextured, fast-path persegi 4-bit CLUT + cache tetangga untuk sprite 2D, serta SWAR 50% semi-transparent `blend()` dan breakdown waktu sub-fase `ot` di `launcher.log`.

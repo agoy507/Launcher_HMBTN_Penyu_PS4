@@ -1399,6 +1399,7 @@ typedef struct {
     uint8_t tex_mode;
     uint16_t mod_clut[16];
     uint16_t mod_clut_mask; /* bit i = 1 iff raw 4-bit CLUT entry i != 0 */
+    uint64_t swar_clut[16]; /* pre-unpacked r|(g<<16)|(b<<32)|(semi<<48) for 4-tap/2-tap SWAR */
 } Gp0PreparedOp;
 
 typedef enum {
@@ -1459,11 +1460,39 @@ static uint64_t g_gp0_band_us_accum = 0;
 static uint32_t g_gp0_bar_cnt_accum = 0;
 static uint32_t g_gp0_rect_cnt_accum = 0;
 
+static inline uint64_t rgb555_to_swar64(uint16_t c)
+{
+    return (uint64_t)(c & 31u) |
+           ((uint64_t)((c >> 5u) & 31u) << 16u) |
+           ((uint64_t)((c >> 10u) & 31u) << 32u) |
+           ((uint64_t)((c >> 15u) & 1u) << 48u);
+}
+
+static inline uint16_t swar64_combine4(uint64_t s00, uint64_t s10, uint64_t s01, uint64_t s11,
+                                       uint32_t w00, uint32_t w10, uint32_t w01, uint32_t w11)
+{
+    const uint64_t sum = s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11 + UINT64_C(0x0000008000800080);
+    uint16_t out = (uint16_t)(((sum >> 8u) & 31u) | (((sum >> 24u) & 31u) << 5u) | (((sum >> 40u) & 31u) << 10u));
+    if ((sum >> 48u) >= 128u)
+        out |= VRAM_MASK_BIT;
+    return out ? out : 1u;
+}
+
+static inline uint16_t swar64_combine2(uint64_t s0, uint64_t s1, uint32_t w)
+{
+    const uint64_t sum = s0 * (256u - w) + s1 * w + UINT64_C(0x0000008000800080);
+    uint16_t out = (uint16_t)(((sum >> 8u) & 31u) | (((sum >> 24u) & 31u) << 5u) | (((sum >> 40u) & 31u) << 10u));
+    if ((sum >> 48u) >= 128u)
+        out |= VRAM_MASK_BIT;
+    return out ? out : 1u;
+}
+
 /* Fast 4-bit CLUT pre-modulated filtered sampler for character billboards with constant scanline V. */
 static inline bool sample_clut4_filtered_const_v(const uint16_t *line0, const uint16_t *line1,
-                                                 const uint16_t mod_clut[16], uint16_t clut_mask,
-                                                 unsigned tex_x, int32_t u_fp, int u_min, int u_max,
-                                                 uint32_t fv, uint8_t mode, uint16_t *out_color)
+                                                 const uint16_t mod_clut[16], const uint64_t swar_clut[16],
+                                                 uint16_t clut_mask, unsigned tex_x, int32_t u_fp,
+                                                 int u_min, int u_max, uint32_t fv, uint8_t mode,
+                                                 uint16_t *out_color)
 {
     const int32_t u_lo = u_min << 16;
     const int32_t u_hi = u_max << 16;
@@ -1502,17 +1531,7 @@ static inline bool sample_clut4_filtered_const_v(const uint16_t *line0, const ui
             return true;
         }
         if (o00 && o10) {
-            const uint16_t t0 = mod_clut[n00];
-            const uint16_t t1 = mod_clut[n10];
-            if (t0 == t1) { *out_color = t0; return true; }
-            const uint32_t inv = 256u - fu;
-            const uint32_t r = ((t0 & 31u) * inv + (t1 & 31u) * fu + 128u) >> 8u;
-            const uint32_t g = (((t0 >> 5u) & 31u) * inv + ((t1 >> 5u) & 31u) * fu + 128u) >> 8u;
-            const uint32_t b = (((t0 >> 10u) & 31u) * inv + ((t1 >> 10u) & 31u) * fu + 128u) >> 8u;
-            uint16_t out = (uint16_t)(r | (g << 5u) | (b << 10u));
-            if (((t0 & VRAM_MASK_BIT) ? inv : 0u) + ((t1 & VRAM_MASK_BIT) ? fu : 0u) >= 128u)
-                out |= VRAM_MASK_BIT;
-            *out_color = out;
+            *out_color = swar64_combine2(swar_clut[n00], swar_clut[n10], fu);
             return true;
         }
         if (o00 && fu < 128u) { *out_color = mod_clut[n00]; return true; }
@@ -1529,17 +1548,7 @@ static inline bool sample_clut4_filtered_const_v(const uint16_t *line0, const ui
             return true;
         }
         if (o00 && o01) {
-            const uint16_t t0 = mod_clut[n00];
-            const uint16_t t1 = mod_clut[n01];
-            if (t0 == t1) { *out_color = t0; return true; }
-            const uint32_t inv = 256u - fv;
-            const uint32_t r = ((t0 & 31u) * inv + (t1 & 31u) * fv + 128u) >> 8u;
-            const uint32_t g = (((t0 >> 5u) & 31u) * inv + ((t1 >> 5u) & 31u) * fv + 128u) >> 8u;
-            const uint32_t b = (((t0 >> 10u) & 31u) * inv + ((t1 >> 10u) & 31u) * fv + 128u) >> 8u;
-            uint16_t out = (uint16_t)(r | (g << 5u) | (b << 10u));
-            if (((t0 & VRAM_MASK_BIT) ? inv : 0u) + ((t1 & VRAM_MASK_BIT) ? fv : 0u) >= 128u)
-                out |= VRAM_MASK_BIT;
-            *out_color = out;
+            *out_color = swar64_combine2(swar_clut[n00], swar_clut[n01], fv);
             return true;
         }
         if (o00 && fv < 128u) { *out_color = mod_clut[n00]; return true; }
@@ -1569,24 +1578,8 @@ static inline bool sample_clut4_filtered_const_v(const uint16_t *line0, const ui
     const uint32_t w11 = 256u - w00 - w10 - w01;
 
     if (o00 && o10 && o01 && o11) {
-        const uint16_t t00 = mod_clut[n00];
-        const uint16_t t10 = mod_clut[n10];
-        const uint16_t t01 = mod_clut[n01];
-        const uint16_t t11 = mod_clut[n11];
-        const uint32_t r = ((t00 & 31u) * w00 + (t10 & 31u) * w10 +
-                            (t01 & 31u) * w01 + (t11 & 31u) * w11 + 128u) >> 8u;
-        const uint32_t g = (((t00 >> 5u) & 31u) * w00 + ((t10 >> 5u) & 31u) * w10 +
-                            ((t01 >> 5u) & 31u) * w01 + ((t11 >> 5u) & 31u) * w11 + 128u) >> 8u;
-        const uint32_t b = (((t00 >> 10u) & 31u) * w00 + ((t10 >> 10u) & 31u) * w10 +
-                            ((t01 >> 10u) & 31u) * w01 + ((t11 >> 10u) & 31u) * w11 + 128u) >> 8u;
-        uint16_t out = (uint16_t)(r | (g << 5u) | (b << 10u));
-        const uint32_t semi_w = ((t00 & VRAM_MASK_BIT) ? w00 : 0u) +
-                                ((t10 & VRAM_MASK_BIT) ? w10 : 0u) +
-                                ((t01 & VRAM_MASK_BIT) ? w01 : 0u) +
-                                ((t11 & VRAM_MASK_BIT) ? w11 : 0u);
-        if (semi_w >= 128u)
-            out |= VRAM_MASK_BIT;
-        *out_color = out;
+        *out_color = swar64_combine4(swar_clut[n00], swar_clut[n10], swar_clut[n01], swar_clut[n11],
+                                     w00, w10, w01, w11);
         return true;
     }
 
@@ -1618,13 +1611,13 @@ static inline bool sample_clut4_filtered_const_v(const uint16_t *line0, const ui
     uint16_t out = (uint16_t)(r | (g << 5u) | (b << 10u));
     if (semi_w * 2u >= opaque_w)
         out |= VRAM_MASK_BIT;
-    *out_color = out;
+    *out_color = out ? out : 1u;
     return true;
 }
 
 static inline bool sample_clut4_filtered_2d(const uint16_t *vram_page,
-                                             const uint16_t clut16[16], uint16_t clut_mask,
-                                             unsigned tex_x, int32_t u_fp, int32_t v_fp,
+                                             const uint16_t clut16[16], const uint64_t swar_clut[16],
+                                             uint16_t clut_mask, unsigned tex_x, int32_t u_fp, int32_t v_fp,
                                              int u_min, int u_max, int v_min, int v_max,
                                              uint8_t mode, uint16_t *out_color)
 {
@@ -1643,8 +1636,53 @@ static inline bool sample_clut4_filtered_2d(const uint16_t *vram_page,
     const int v1 = (v0 < v_max) ? (v0 + 1) : v0;
     const uint16_t *line0 = vram_page + (size_t)(unsigned)v0 * PENYU_VRAM_WIDTH;
     const uint16_t *line1 = vram_page + (size_t)(unsigned)v1 * PENYU_VRAM_WIDTH;
-    return sample_clut4_filtered_const_v(line0, line1, clut16, clut_mask, tex_x,
+    return sample_clut4_filtered_const_v(line0, line1, clut16, swar_clut, clut_mask, tex_x,
                                          u_fp, u_min, u_max, fv, mode, out_color);
+}
+
+/* C0-continuous 2-tap adaptive linear filter for 8-bit CLUT (crisp centers, 50/50 at texel borders). */
+static inline bool sample_clut8_c0_2tap(const uint16_t *vram_page, const uint16_t *palette,
+                                        unsigned tex_x, unsigned clut_x, int32_t u_fp, int32_t v_fp,
+                                        int u_min, int u_max, int v_min, int v_max,
+                                        uint16_t *out_color)
+{
+    const int32_t u_lo = u_min << 16, u_hi = u_max << 16;
+    const int32_t v_lo = v_min << 16, v_hi = v_max << 16;
+    const int32_t cuc = u_fp < u_lo ? u_lo : (u_fp > u_hi ? u_hi : u_fp);
+    const int32_t cvc = v_fp < v_lo ? v_lo : (v_fp > v_hi ? v_hi : v_fp);
+    const int u = cuc >> 16;
+    const int v = cvc >> 16;
+    const uint16_t *row0 = vram_page + (size_t)(unsigned)v * PENYU_VRAM_WIDTH;
+    const uint16_t p0 = row0[(tex_x + ((unsigned)u >> 1u)) & VRAM_X_MASK];
+    const uint16_t c0 = palette[(clut_x + ((p0 >> (((unsigned)u & 1u) << 3u)) & 255u)) & VRAM_X_MASK];
+    if (!c0)
+        return false;
+
+    const int fu = (int)((cuc >> 8) & 255) - 128;
+    const int fv = (int)((cvc >> 8) & 255) - 128;
+    const int afu = fu < 0 ? -fu : fu;
+    const int afv = fv < 0 ? -fv : fv;
+    uint32_t w;
+    uint16_t c1;
+    if (afu >= afv) {
+        if (afu < 24) { *out_color = c0; return true; }
+        const int u2 = (fu < 0) ? (u > u_min ? u - 1 : u_min) : (u < u_max ? u + 1 : u_max);
+        w = (uint32_t)afu;
+        const uint16_t p1 = row0[(tex_x + ((unsigned)u2 >> 1u)) & VRAM_X_MASK];
+        c1 = palette[(clut_x + ((p1 >> (((unsigned)u2 & 1u) << 3u)) & 255u)) & VRAM_X_MASK];
+    } else {
+        if (afv < 24) { *out_color = c0; return true; }
+        const int v2 = (fv < 0) ? (v > v_min ? v - 1 : v_min) : (v < v_max ? v + 1 : v_max);
+        w = (uint32_t)afv;
+        const uint16_t p1 = vram_page[(size_t)(unsigned)v2 * PENYU_VRAM_WIDTH + ((tex_x + ((unsigned)u >> 1u)) & VRAM_X_MASK)];
+        c1 = palette[(clut_x + ((p1 >> (((unsigned)u & 1u) << 3u)) & 255u)) & VRAM_X_MASK];
+    }
+    if (!c1 || c0 == c1) {
+        *out_color = c0;
+        return true;
+    }
+    *out_color = swar64_combine2(rgb555_to_swar64(c0), rgb555_to_swar64(c1), w);
+    return true;
 }
 
 static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *op,
@@ -1766,6 +1804,7 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
     /* Specialized Path 2: Fast 4-bit CLUT character billboard (filtered, constant V per scanline!). */
     if (is_textured && fast_opaque && filter_tex && use_mod_clut4 && no_tex_mask && abs_int(dv_fp) <= 64) {
         const uint16_t *clut16 = op->mod_clut;
+        const uint64_t *swar_clut = op->swar_clut;
         const uint16_t clut_mask = op->mod_clut_mask;
         const int32_t v_lo = v_min << 16;
         const int32_t v_hi = v_max << 16;
@@ -1800,7 +1839,7 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
             const int hx_end = h_left + d_max + 1;
             for (int hx = h_left + d_min; hx < hx_end; ++hx) {
                 uint16_t c;
-                if (sample_clut4_filtered_const_v(line0, line1, clut16, clut_mask,
+                if (sample_clut4_filtered_const_v(line0, line1, clut16, swar_clut, clut_mask,
                                                   tex.x, u_fp, u_min, u_max, fv, tex_mode, &c)) {
                     hd_line[hx] = c;
                 }
@@ -1810,12 +1849,15 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
         return;
     }
 
-    /* Specialized Path 3: Opaque textured triangles (Gouraud CLUT4 LUT, 8-bit, 15-bit, or filtered). */
+    /* Specialized Path 3: Opaque textured triangles (Gouraud CLUT4/8 LUT, or filtered). */
     if (is_textured && fast_opaque) {
         const uint16_t *clut16 = op->mod_clut;
+        const uint64_t *swar_clut = op->swar_clut;
         const uint16_t clut_mask = op->mod_clut_mask;
         const uint16_t *vram_page = vram + (size_t)tex.y * PENYU_VRAM_WIDTH;
         const unsigned tex_x = tex.x;
+        const int32_t u_lo = u_min << 16, u_hi = u_max << 16;
+        const int32_t v_lo = v_min << 16, v_hi = v_max << 16;
 
         for (int hy = h_top; hy < h_bottom;
              ++hy, ea_row += h_step_ea_y, eb_row += h_step_eb_y, ec_row += h_step_ec_y,
@@ -1856,7 +1898,7 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
                         u_fp += du_fp; v_fp += dv_fp;
                         r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp;
                     }
-                } else if (tex.depth == 1u && no_tex_mask && !is_smooth) {
+                } else if (tex.depth == 1u && no_tex_mask) {
                     const unsigned clut_x = tex.clut_x;
                     for (int hx = h_left + d_min; hx < hx_end; ++hx) {
                         int ui = u_fp >> 16;
@@ -1866,9 +1908,13 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
                         const uint16_t packed = vram_page[(size_t)(unsigned)vi * PENYU_VRAM_WIDTH +
                                                           ((tex_x + ((unsigned)ui >> 1u)) & VRAM_X_MASK)];
                         const uint16_t texel = palette[(clut_x + ((packed >> (((unsigned)ui & 1u) << 3u)) & 255u)) & VRAM_X_MASK];
-                        if (texel)
-                            hd_line[hx] = is_raw ? texel : modulate_channels(texel, flat_r, flat_g, flat_b);
+                        if (texel) {
+                            if (is_raw) hd_line[hx] = texel;
+                            else if (is_smooth) hd_line[hx] = modulate_channels(texel, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                            else hd_line[hx] = modulate_channels(texel, flat_r, flat_g, flat_b);
+                        }
                         u_fp += du_fp; v_fp += dv_fp;
+                        if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
                     }
                 } else {
                     for (int hx = h_left + d_min; hx < hx_end; ++hx) {
@@ -1889,10 +1935,58 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
                     }
                 }
             } else if ((use_mod_clut4 || use_raw_clut4) && no_tex_mask) {
-                if (!is_smooth || is_raw) {
+                if (tex_mode == 2u) {
+                    /* Fast cell-cached C0-continuous 2-tap adaptive linear filter for 3D buildings/terrain. */
+                    int prev_u = -1, prev_v = -1;
+                    unsigned n0 = 0u;
+                    const uint16_t *row0 = NULL;
+                    bool op0 = false;
+                    for (int hx = h_left + d_min; hx < hx_end; ++hx, u_fp += du_fp, v_fp += dv_fp) {
+                        const int32_t cuc = u_fp < u_lo ? u_lo : (u_fp > u_hi ? u_hi : u_fp);
+                        const int32_t cvc = v_fp < v_lo ? v_lo : (v_fp > v_hi ? v_hi : v_fp);
+                        const int u = cuc >> 16;
+                        const int v = cvc >> 16;
+                        if (u != prev_u || v != prev_v) {
+                            prev_u = u;
+                            prev_v = v;
+                            row0 = vram_page + (size_t)(unsigned)v * PENYU_VRAM_WIDTH;
+                            n0 = (row0[(tex_x + ((unsigned)u >> 2u)) & VRAM_X_MASK] >> (((unsigned)u & 3u) << 2u)) & 15u;
+                            op0 = ((clut_mask >> n0) & 1u) != 0u;
+                        }
+                        if (!op0) {
+                            if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
+                            continue;
+                        }
+                        const int fu = (int)((cuc >> 8) & 255) - 128;
+                        const int fv = (int)((cvc >> 8) & 255) - 128;
+                        const int afu = fu < 0 ? -fu : fu;
+                        const int afv = fv < 0 ? -fv : fv;
+                        uint16_t c = clut16[n0];
+                        if (afu >= afv) {
+                            if (afu >= 24) {
+                                const int u2 = (fu < 0) ? (u > u_min ? u - 1 : u_min) : (u < u_max ? u + 1 : u_max);
+                                const unsigned n1 = (row0[(tex_x + ((unsigned)u2 >> 2u)) & VRAM_X_MASK] >> (((unsigned)u2 & 3u) << 2u)) & 15u;
+                                if (n0 != n1 && ((clut_mask >> n1) & 1u) != 0u)
+                                    c = swar64_combine2(swar_clut[n0], swar_clut[n1], (uint32_t)afu);
+                            }
+                        } else if (afv >= 24) {
+                            const int v2 = (fv < 0) ? (v > v_min ? v - 1 : v_min) : (v < v_max ? v + 1 : v_max);
+                            const uint16_t *row1 = vram_page + (size_t)(unsigned)v2 * PENYU_VRAM_WIDTH;
+                            const unsigned n1 = (row1[(tex_x + ((unsigned)u >> 2u)) & VRAM_X_MASK] >> (((unsigned)u & 3u) << 2u)) & 15u;
+                            if (n0 != n1 && ((clut_mask >> n1) & 1u) != 0u)
+                                c = swar64_combine2(swar_clut[n0], swar_clut[n1], (uint32_t)afv);
+                        }
+                        if (!is_smooth || is_raw) {
+                            hd_line[hx] = c;
+                        } else {
+                            hd_line[hx] = modulate_channels(c, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                            r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp;
+                        }
+                    }
+                } else if (!is_smooth || is_raw) {
                     for (int hx = h_left + d_min; hx < hx_end; ++hx) {
                         uint16_t c;
-                        if (sample_clut4_filtered_2d(vram_page, clut16, clut_mask, tex_x,
+                        if (sample_clut4_filtered_2d(vram_page, clut16, swar_clut, clut_mask, tex_x,
                                                      u_fp, v_fp, u_min, u_max, v_min, v_max, tex_mode, &c)) {
                             hd_line[hx] = c;
                         }
@@ -1901,13 +1995,26 @@ static void rasterize_prepared_tri_strip(PenyuHost *host, const Gp0PreparedOp *o
                 } else {
                     for (int hx = h_left + d_min; hx < hx_end; ++hx) {
                         uint16_t c;
-                        if (sample_clut4_filtered_2d(vram_page, clut16, clut_mask, tex_x,
+                        if (sample_clut4_filtered_2d(vram_page, clut16, swar_clut, clut_mask, tex_x,
                                                      u_fp, v_fp, u_min, u_max, v_min, v_max, tex_mode, &c)) {
                             hd_line[hx] = modulate_channels(c, r_fp >> 16, g_fp >> 16, b_fp >> 16);
                         }
                         u_fp += du_fp; v_fp += dv_fp;
                         r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp;
                     }
+                }
+            } else if (tex.depth == 1u && no_tex_mask && tex_mode == 2u) {
+                const unsigned clut_x = tex.clut_x;
+                for (int hx = h_left + d_min; hx < hx_end; ++hx) {
+                    uint16_t c;
+                    if (sample_clut8_c0_2tap(vram_page, palette, tex_x, clut_x, u_fp, v_fp,
+                                             u_min, u_max, v_min, v_max, &c)) {
+                        if (is_raw) hd_line[hx] = c;
+                        else if (is_smooth) hd_line[hx] = modulate_channels(c, r_fp >> 16, g_fp >> 16, b_fp >> 16);
+                        else hd_line[hx] = modulate_channels(c, flat_r, flat_g, flat_b);
+                    }
+                    u_fp += du_fp; v_fp += dv_fp;
+                    if (is_smooth) { r_fp += dr_fp; g_fp += dg_fp; b_fp += db_fp; }
                 }
             } else {
                 for (int hx = h_left + d_min; hx < hx_end; ++hx) {
@@ -2225,8 +2332,10 @@ static void prepare_triangle_hd(Gp0Pool *p, PenyuHost *host, const PenyuDrawEnv 
                 mask |= (uint16_t)(1u << i);
                 op.mod_clut[i] = (!premod || style->raw)
                     ? raw : modulate_channels(raw, op.flat_r, op.flat_g, op.flat_b);
+                op.swar_clut[i] = rgb555_to_swar64(op.mod_clut[i]);
             } else {
                 op.mod_clut[i] = 0u;
+                op.swar_clut[i] = 0u;
             }
         }
         op.mod_clut_mask = mask;
@@ -2234,7 +2343,7 @@ static void prepare_triangle_hd(Gp0Pool *p, PenyuHost *host, const PenyuDrawEnv 
     }
 
     op.flags = flags;
-    op.tex_mode = (tex_filter == 2u) ? 2u : 1u;
+    op.tex_mode = (tex_filter == 2u && !style->is_sprite_quad) ? 2u : 1u;
     ++g_gp0_tris_accum;
     if (filter_tex)
         ++g_gp0_filt_tris_accum;
