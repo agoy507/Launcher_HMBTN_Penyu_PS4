@@ -18,7 +18,8 @@ Launcher PS4 untuk menjalankan **Harvest Moon: Back to Nature (Si Penyu)** versi
 5. [Save State & Load State (5 Slot)](#save-state--load-state-5-slot)
 6. [Daftar Cheat](#daftar-cheat)
 7. [Auto-Update OTA di PS4](#auto-update-ota-di-ps4)
-8. [Konfigurasi `settings.cfg`](#konfigurasi-settingscfg)
+8. [Tool Downloader OTA untuk PS4 Offline (Windows)](#tool-downloader-ota-untuk-ps4-offline-windows)
+9. [Konfigurasi `settings.cfg`](#konfigurasi-settingscfg)
 
 ---
 
@@ -58,10 +59,13 @@ Launcher PS4 untuk menjalankan **Harvest Moon: Back to Nature (Si Penyu)** versi
      *(Saat launcher dibuka, `hmgame.dll`, `patch_id.hmp`, dan `hmbtn_core.elf` terbaru otomatis diunduh dan diverifikasi.)*
 
    - **Jika PS4 offline (Tanpa internet di PS4):**
-     Salin manual file game Penyu (`hmgame.dll`, `patch_id.hmp`, dan opsional `patch_en.hmp`) serta `releases/hmbtn_core.elf` ke `/data/HMBTN_Launcher/`:
+     Cara termudah: jalankan **`HMBTN_Offline_OTA_Downloader.exe`** di PC Windows (tersedia di [GitHub Releases](https://github.com/agoy507/Launcher_HMBTN_Penyu_PS4/releases/latest) dan folder `releases/` — tanpa perlu install Python) untuk mengunduh otomatis seluruh file OTA Penyu, `hmbtn_core.elf` + `hmbtn_core.ver`, `.pkg`, dan `settings.cfg` (`ota=0`) dengan verifikasi SHA-256 penuh.
+
+     Atau salin manual ke `/data/HMBTN_Launcher/` hingga susunannya seperti berikut:
      ```text
      /data/HMBTN_Launcher/
-     ├── hmbtn_core.elf      <-- Opsional: core launcher terbaru dari folder releases/
+     ├── hmbtn_core.elf      <-- Core launcher terbaru dari folder releases/
+     ├── hmbtn_core.ver      <-- Penanda versi core (mis. v1.17.0)
      ├── hmgame.dll          <-- Biner game v2.0+ Penyu
      ├── patch_id.hmp        <-- Patch bahasa Indonesia v2.0+
      ├── patch_en.hmp        <-- Opsional (Bahasa Inggris)
@@ -170,6 +174,40 @@ Masuk ke **`L3 + R3` → `CHEAT`**:
 Selama **AUTO-CEK UPDATE** dalam posisi **NYALA** (`ota=1`), setiap kali launcher dibuka:
 1. **Hot-Update Core (GitHub Releases)**: bootstrapper mengecek `releases/latest` di repo GitHub ini. Jika rilis baru menyertakan `hmbtn_core.elf`, core baru otomatis diunduh ke `/data/HMBTN_Launcher/hmbtn_core.elf`, diverifikasi ukuran + SHA-256 + header ELF64, lalu **langsung aktif pada boot yang sama tanpa perlu install PKG baru**.
 2. **Game Data Auto-OTA (Penyu)**: mengecek `hmbtn-loader.json` dari server Penyu dan menawarkan/mengunduh file yang berubah (`hmgame.dll`, `patch_id.hmp`, `patch_en.hmp`) dengan verifikasi SHA-256 penuh.
+
+---
+
+## Tool Downloader OTA untuk PS4 Offline (Windows)
+
+Jika PS4 tidak dihubungkan ke internet, gunakan **`HMBTN_Offline_OTA_Downloader.exe`** (Windows 10/11, langsung jalan tanpa perlu install Python) dari halaman [GitHub Releases](https://github.com/agoy507/Launcher_HMBTN_Penyu_PS4/releases/latest) atau folder `releases/` untuk menyiapkan paket update offline di PC maupun langsung ke PS4.
+
+### Apa yang Diunduh & Disiapkan Tool Ini
+- **Core PS4 (`GitHub Releases`)**: `hmbtn_core.elf` (cek header ELF64 + ukuran + SHA-256), `hmbtn_core.ver`, serta opsional installer `UP0000-HMBT00003_00-HMBTNLAUNCHER001.pkg` (cek header CNT + SHA-256).
+- **Data Game (`Server Penyu 2.0`)**: `hmgame.dll`, `patch_id.hmp`, dan opsional `patch_en.hmp` (verifikasi SHA-256 + replace aman via file sementara `.part`).
+- **Kelengkapan Folder Offline**: otomatis membuat folder `disc/` dan `cache/`, menulis panduan `CARA_PASANG_OFFLINE.txt`, serta opsi membuat `settings.cfg` dengan `ota=0` (tidak menimpa `settings.cfg` lama jika sudah ada) agar PS4 tidak menunggu koneksi internet saat boot.
+
+### Cara Pemakaian (GUI Windows)
+1. Unduh dan jalankan **`HMBTN_Offline_OTA_Downloader.exe`** — tool otomatis mengecek versi terbaru Penyu & GitHub.
+2. Pilih folder tujuan:
+   - Untuk transfer lewat flashdisk: colokkan USB format **exFAT**, lalu klik **`Deteksi USB`** (otomatis mengarah ke `USB:\HMBTN_Launcher` dan menaruh `.pkg` di root USB).
+   - Atau klik **`Pilih...`** untuk menyimpan ke folder PC terlebih dahulu.
+3. Atur centang paket sesuai kebutuhan (`patch_en.hmp`, `.pkg Installer`, dan `Buat settings.cfg (ota=0) jika belum ada`).
+4. Klik **`Download Paket Offline`** dan tunggu sampai semua komponen berstatus **`UP TO DATE`**.
+5. Salin file **`disc.bin`** milik Anda ke dalam `HMBTN_Launcher\disc\disc.bin`.
+6. Pindahkan ke PS4 dengan salah satu cara:
+   - **Via USB (exFAT)**: di PS4 install `.pkg` (jika belum pernah install) lewat **GoldHEN → Package Installer**, lalu salin folder `/mnt/usb0/HMBTN_Launcher/` ke `/data/HMBTN_Launcher/` via **PS4-Xplorer**.
+   - **Via LAN FTP**: aktifkan FTP GoldHEN di PS4, isi IP PS4 & Port (`2121`), lalu klik **`Sync Folder ke PS4 (FTP)`** (otomatis mengirim file ke `/data/HMBTN_Launcher/`, dan `.pkg` ke `/data/pkg/` bila ada).
+
+### Cara Update Offline di Versi Mendatang
+- Cukup jalankan ulang `HMBTN_Offline_OTA_Downloader.exe` ke folder `HMBTN_Launcher` yang sama: file yang hash-nya masih cocok otomatis di-skip, hanya file baru/berubah yang diunduh.
+- Saat menyalin hasil update ke `/data/HMBTN_Launcher/` di PS4, **save data (`slot1.mcr`, `slot2.mcr`) dan `states/` tetap aman** selama Anda hanya menimpa file update tanpa menghapus folder data lama.
+
+### Mode Command-Line (CLI Opsional)
+```bat
+HMBTN_Offline_OTA_Downloader.exe --check --dir E:\HMBTN_Launcher
+HMBTN_Offline_OTA_Downloader.exe --download --offline-cfg --dir E:\HMBTN_Launcher
+```
+Flag lain yang tersedia: `--skip-en` (lewati `patch_en.hmp`), `--skip-pkg` (lewati `.pkg`), `--force` (paksa download ulang semua file), `--log-file <path>`.
 
 ---
 
